@@ -1,0 +1,2013 @@
+# RERA AI — Plan 1: Foundations & Legal Corpus Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Stand up the running stack and build the deterministic legal core — a
+citation resolver that fails closed, and an interest/delay engine accurate to the
+rupee.
+
+**Architecture:** Single-host Docker Compose (Postgres 16 + pgvector, Redis,
+FastAPI). All legal logic lives in `packages/core` as pure, importable functions
+with no HTTP or database coupling at the computation layer. The corpus is
+hand-curated YAML under `corpus-data/`, loaded into `corpus_nodes` with stable
+hierarchical IDs. Interest is a time-series computation over MCLR rate periods,
+per payment tranche.
+
+**Tech Stack:** Python 3.12, FastAPI, SQLAlchemy 2.0, Alembic, Pydantic v2,
+pytest, Docker Compose, Postgres 16 + pgvector, Redis, ruff, mypy.
+
+---
+
+## Day Map
+
+| Day | Tasks | Deliverable |
+|---|---|---|
+| 1 | 1–2 | Compose stack up, `/health` green, CI passing |
+| 2 | 3–4 | Alembic wired, `corpus_nodes` migrated |
+| 3 | 5 | Corpus YAML format + loader |
+| 4 | 6 | Citation resolver, fails closed |
+| 5 | 7 | MCLR table + migration |
+| 6 | 8 | Rate-period splitting |
+| 7 | 9 | Per-tranche interest calculator |
+| 8 | 10 | Delay computation |
+| 9 | 11 | Golden-case fixture harness |
+| 10 | 12 | Stage 0 triage service + buffer |
+
+---
+
+## File Structure
+
+**Created in this plan:**
+
+| Path | Responsibility |
+|---|---|
+| `pyproject.toml` | Deps, ruff/mypy/pytest config |
+| `infra/docker-compose.yml` | Postgres+pgvector, Redis, api |
+| `infra/Dockerfile.api` | API image |
+| `apps/api/main.py` | FastAPI app, health only. **No legal logic** |
+| `packages/core/db.py` | Engine, session factory, Base |
+| `packages/core/settings.py` | Pydantic settings from env |
+| `packages/core/corpus/models.py` | `CorpusNode` ORM model |
+| `packages/core/corpus/schema.py` | Pydantic schemas for corpus YAML |
+| `packages/core/corpus/loader.py` | YAML → flattened nodes |
+| `packages/core/corpus/resolver.py` | Citation resolution, fails closed |
+| `packages/core/relief/models.py` | `MclrRate` ORM model |
+| `packages/core/relief/rate_periods.py` | Split a span into rate periods |
+| `packages/core/relief/interest.py` | Per-tranche interest computation |
+| `packages/core/relief/delay.py` | Possession delay computation |
+| `packages/core/triage.py` | Stage 0 free triage |
+| `alembic/` | Migrations |
+| `tests/` | Mirrors package structure |
+| `tests/fixtures/cases/` | Golden cases |
+| `.github/workflows/ci.yml` | ruff, mypy, pytest |
+
+---
+
+### Task 1: Project scaffolding and Compose stack
+
+**Files:**
+- Create: `pyproject.toml`
+- Create: `packages/core/__init__.py`, `packages/core/settings.py`
+- Create: `apps/api/__init__.py`, `apps/api/main.py`
+- Create: `infra/docker-compose.yml`, `infra/Dockerfile.api`
+- Create: `.env.example`
+- Test: `tests/api/test_health.py`
+
+- [ ] **Step 1: Create `pyproject.toml`**
+
+```toml
+[project]
+name = "rera-ai"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "sqlalchemy>=2.0.36",
+    "alembic>=1.14",
+    "psycopg[binary]>=3.2",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.7",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3", "pytest-cov>=6.0", "httpx>=0.28", "ruff>=0.8", "mypy>=1.14", "types-PyYAML"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["packages*", "apps*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+```
+
+- [ ] **Step 2: Create `packages/core/settings.py`**
+
+```python
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    database_url: str = "postgresql+psycopg://rera:rera@localhost:5432/rera"
+    redis_url: str = "redis://localhost:6379/0"
+    environment: str = "development"
+
+    # Prescribed interest = SBI highest MCLR + this spread.
+    # Config, NOT a constant — verify against current Maharashtra rules.
+    interest_spread_over_mclr: str = "0.02"
+
+
+settings = Settings()
+```
+
+- [ ] **Step 3: Write the failing test**
+
+Create `tests/api/test_health.py`:
+
+```python
+from fastapi.testclient import TestClient
+
+from apps.api.main import app
+
+client = TestClient(app)
+
+
+def test_health_returns_ok() -> None:
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+```
+
+- [ ] **Step 4: Run the test to verify it fails**
+
+Run: `python -m pytest tests/api/test_health.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'apps.api.main'`
+
+- [ ] **Step 5: Write the minimal implementation**
+
+Create `apps/api/main.py`:
+
+```python
+from fastapi import FastAPI
+
+app = FastAPI(title="RERA AI API")
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+```
+
+Create empty `apps/__init__.py`, `apps/api/__init__.py`, `packages/__init__.py`,
+`packages/core/__init__.py`, `tests/__init__.py`, `tests/api/__init__.py`.
+
+- [ ] **Step 6: Run the test to verify it passes**
+
+Run: `python -m pytest tests/api/test_health.py -v`
+Expected: PASS
+
+- [ ] **Step 7: Create `infra/docker-compose.yml`**
+
+```yaml
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: rera
+      POSTGRES_PASSWORD: rera
+      POSTGRES_DB: rera
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rera"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
+  api:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.api
+    environment:
+      DATABASE_URL: postgresql+psycopg://rera:rera@db:5432/rera
+      REDIS_URL: redis://redis:6379/0
+    ports: ["8000:8000"]
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+volumes:
+  pgdata:
+```
+
+- [ ] **Step 8: Create `infra/Dockerfile.api`**
+
+```dockerfile
+FROM python:3.12-slim
+
+WORKDIR /app
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+
+COPY pyproject.toml ./
+RUN pip install --no-cache-dir -e . 2>/dev/null || pip install --no-cache-dir \
+    fastapi uvicorn[standard] sqlalchemy alembic "psycopg[binary]" \
+    pydantic pydantic-settings pyyaml
+
+COPY packages ./packages
+COPY apps ./apps
+COPY alembic.ini ./
+COPY alembic ./alembic
+
+CMD ["uvicorn", "apps.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+- [ ] **Step 9: Create `.env.example`**
+
+```
+DATABASE_URL=postgresql+psycopg://rera:rera@localhost:5432/rera
+REDIS_URL=redis://localhost:6379/0
+ENVIRONMENT=development
+INTEREST_SPREAD_OVER_MCLR=0.02
+```
+
+- [ ] **Step 10: Verify the stack starts**
+
+Run: `docker compose -f infra/docker-compose.yml up -d db redis`
+Then: `docker compose -f infra/docker-compose.yml ps`
+Expected: both `db` and `redis` show `healthy`
+
+- [ ] **Step 11: Commit**
+
+```bash
+git add pyproject.toml packages apps infra .env.example tests
+git commit -m "feat: scaffold project, Compose stack, and health endpoint"
+```
+
+---
+
+### Task 2: CI workflow
+
+**Files:**
+- Create: `.github/workflows/ci.yml`
+
+- [ ] **Step 1: Create the workflow**
+
+```yaml
+name: CI
+
+on:
+  push: {branches: [main]}
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: rera
+          POSTGRES_PASSWORD: rera
+          POSTGRES_DB: rera
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U rera"
+          --health-interval 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg://rera:rera@localhost:5432/rera
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: mypy packages apps
+      - run: pytest --cov=packages --cov-report=term-missing
+```
+
+- [ ] **Step 2: Verify locally before pushing**
+
+Run: `ruff check . && ruff format --check . && mypy packages apps && pytest`
+Expected: all four pass
+
+- [ ] **Step 3: Commit and push**
+
+```bash
+git add .github/workflows/ci.yml
+git commit -m "ci: add lint, type-check, and test workflow"
+git push
+```
+
+- [ ] **Step 4: Confirm CI is green**
+
+Run: `gh run watch`
+Expected: workflow concludes with `success`
+
+---
+
+### Task 3: Database session plumbing
+
+**Files:**
+- Create: `packages/core/db.py`
+- Test: `tests/core/test_db.py`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/core/test_db.py`:
+
+```python
+from sqlalchemy import text
+
+from packages.core.db import Base, session_scope
+
+
+def test_base_has_metadata() -> None:
+    assert Base.metadata is not None
+
+
+def test_session_scope_executes_query() -> None:
+    with session_scope() as session:
+        result = session.execute(text("SELECT 1")).scalar_one()
+    assert result == 1
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `python -m pytest tests/core/test_db.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.db'`
+
+- [ ] **Step 3: Write the implementation**
+
+Create `packages/core/db.py`:
+
+```python
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+
+from packages.core.settings import settings
+
+engine = create_engine(settings.database_url, pool_pre_ping=True)
+SessionFactory = sessionmaker(bind=engine, expire_on_commit=False)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+@contextmanager
+def session_scope() -> Iterator[Session]:
+    session = SessionFactory()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+```
+
+Create empty `tests/core/__init__.py`.
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `python -m pytest tests/core/test_db.py -v`
+Expected: PASS (requires the `db` service running)
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add packages/core/db.py tests/core
+git commit -m "feat: add database engine and session scope"
+```
+
+---
+
+### Task 4: Alembic and the corpus_nodes migration
+
+**Files:**
+- Create: `alembic.ini`, `alembic/env.py`, `alembic/versions/0001_corpus_nodes.py`
+- Create: `packages/core/corpus/__init__.py`, `packages/core/corpus/models.py`
+- Test: `tests/core/corpus/test_models.py`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/core/corpus/test_models.py`:
+
+```python
+from datetime import date
+
+from packages.core.corpus.models import CorpusNode
+from packages.core.db import session_scope
+
+
+def test_corpus_node_roundtrip() -> None:
+    node = CorpusNode(
+        id="TEST_ACT/s1",
+        instrument="act",
+        citation_label="Section 1, Test Act",
+        text="This is section one.",
+        text_hash="abc123",
+        effective_from=date(2016, 5, 1),
+        effective_to=None,
+        parent_id=None,
+    )
+    with session_scope() as session:
+        session.merge(node)
+
+    with session_scope() as session:
+        loaded = session.get(CorpusNode, "TEST_ACT/s1")
+        assert loaded is not None
+        assert loaded.citation_label == "Section 1, Test Act"
+        session.delete(loaded)
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `python -m pytest tests/core/corpus/test_models.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.corpus'`
+
+- [ ] **Step 3: Write the model**
+
+Create `packages/core/corpus/models.py`:
+
+```python
+from datetime import date
+
+from sqlalchemy import Date, ForeignKey, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
+
+from packages.core.db import Base
+
+
+class CorpusNode(Base):
+    __tablename__ = "corpus_nodes"
+
+    id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    instrument: Mapped[str] = mapped_column(String(32))
+    citation_label: Mapped[str] = mapped_column(String(512))
+    text: Mapped[str] = mapped_column(Text)
+    text_hash: Mapped[str] = mapped_column(String(64))
+    effective_from: Mapped[date] = mapped_column(Date)
+    effective_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    parent_id: Mapped[str | None] = mapped_column(
+        ForeignKey("corpus_nodes.id"), nullable=True
+    )
+```
+
+Create empty `packages/core/corpus/__init__.py` and `tests/core/corpus/__init__.py`.
+
+- [ ] **Step 4: Create `alembic.ini`**
+
+```ini
+[alembic]
+script_location = alembic
+prepend_sys_path = .
+
+[loggers]
+keys = root
+
+[handlers]
+keys = console
+
+[formatters]
+keys = generic
+
+[logger_root]
+level = WARN
+handlers = console
+
+[handler_console]
+class = StreamHandler
+args = (sys.stderr,)
+formatter = generic
+
+[formatter_generic]
+format = %(levelname)-5.5s [%(name)s] %(message)s
+```
+
+- [ ] **Step 5: Create `alembic/env.py`**
+
+```python
+from logging.config import fileConfig
+
+from alembic import context
+from sqlalchemy import engine_from_config, pool
+
+from packages.core.corpus import models as corpus_models  # noqa: F401
+from packages.core.db import Base
+from packages.core.settings import settings
+
+config = context.config
+config.set_main_option("sqlalchemy.url", settings.database_url)
+if config.config_file_name is not None:
+    fileConfig(config.config_file_name)
+
+target_metadata = Base.metadata
+
+
+def run_migrations_offline() -> None:
+    context.configure(
+        url=settings.database_url,
+        target_metadata=target_metadata,
+        literal_binds=True,
+    )
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+def run_migrations_online() -> None:
+    connectable = engine_from_config(
+        config.get_section(config.config_ini_section, {}),
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+    )
+    with connectable.connect() as connection:
+        context.configure(connection=connection, target_metadata=target_metadata)
+        with context.begin_transaction():
+            context.run_migrations()
+
+
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    run_migrations_online()
+```
+
+Create `alembic/script.py.mako` with the standard Alembic template (run
+`alembic init alembic` in a scratch directory and copy it, then overwrite `env.py`
+with the above).
+
+- [ ] **Step 6: Generate and apply the migration**
+
+Run: `alembic revision --autogenerate -m "corpus_nodes"`
+Then: `alembic upgrade head`
+Expected: `corpus_nodes` table created
+
+- [ ] **Step 7: Run the test to verify it passes**
+
+Run: `python -m pytest tests/core/corpus/test_models.py -v`
+Expected: PASS
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add alembic.ini alembic packages/core/corpus tests/core/corpus
+git commit -m "feat: add Alembic and corpus_nodes table"
+```
+
+---
+
+### Task 5: Corpus YAML format and loader
+
+The corpus is hand-curated YAML, one file per instrument, version-controlled and
+reviewable. The loader flattens the hierarchy into nodes with stable IDs.
+
+**Files:**
+- Create: `corpus-data/rera_act_2016.yaml`
+- Create: `packages/core/corpus/schema.py`, `packages/core/corpus/loader.py`
+- Test: `tests/core/corpus/test_loader.py`
+
+- [ ] **Step 1: Create the corpus source file**
+
+Create `corpus-data/rera_act_2016.yaml`. Text below is abridged for the fixture —
+**replace with the full verbatim statutory text before launch**:
+
+```yaml
+instrument: act
+id_prefix: RERA_ACT_2016
+citation_suffix: "RERA Act, 2016"
+effective_from: 2016-05-01
+nodes:
+  - id: s18
+    label: "Section 18"
+    text: "Return of amount and compensation."
+    children:
+      - id: "1"
+        label: "Section 18(1)"
+        text: >-
+          If the promoter fails to complete or is unable to give possession of an
+          apartment, plot or building in accordance with the terms of the
+          agreement for sale or, as the case may be, duly completed by the date
+          specified therein, he shall be liable on demand to the allottees, in
+          case the allottee wishes to withdraw from the project, without
+          prejudice to any other remedy available, to return the amount received
+          by him in respect of that apartment, plot, building, with interest at
+          such rate as may be prescribed in this behalf including compensation
+          in the manner as provided under this Act.
+        children:
+          - id: proviso
+            label: "Proviso to Section 18(1)"
+            text: >-
+              Provided that where an allottee does not intend to withdraw from
+              the project, he shall be paid, by the promoter, interest for every
+              month of delay, till the handing over of the possession, at such
+              rate as may be prescribed.
+```
+
+- [ ] **Step 2: Write the failing test**
+
+Create `tests/core/corpus/test_loader.py`:
+
+```python
+from datetime import date
+from pathlib import Path
+
+from packages.core.corpus.loader import load_corpus_file
+
+FIXTURE = Path("corpus-data/rera_act_2016.yaml")
+
+
+def test_loader_produces_stable_hierarchical_ids() -> None:
+    nodes = load_corpus_file(FIXTURE)
+    ids = {n.id for n in nodes}
+    assert "RERA_ACT_2016/s18" in ids
+    assert "RERA_ACT_2016/s18/1" in ids
+    assert "RERA_ACT_2016/s18/1/proviso" in ids
+
+
+def test_loader_sets_parent_links() -> None:
+    nodes = {n.id: n for n in load_corpus_file(FIXTURE)}
+    assert nodes["RERA_ACT_2016/s18"].parent_id is None
+    assert nodes["RERA_ACT_2016/s18/1"].parent_id == "RERA_ACT_2016/s18"
+    assert nodes["RERA_ACT_2016/s18/1/proviso"].parent_id == "RERA_ACT_2016/s18/1"
+
+
+def test_loader_builds_citation_labels() -> None:
+    nodes = {n.id: n for n in load_corpus_file(FIXTURE)}
+    assert nodes["RERA_ACT_2016/s18/1"].citation_label == "Section 18(1), RERA Act, 2016"
+
+
+def test_loader_inherits_effective_from() -> None:
+    nodes = {n.id: n for n in load_corpus_file(FIXTURE)}
+    assert nodes["RERA_ACT_2016/s18/1"].effective_from == date(2016, 5, 1)
+
+
+def test_loader_hashes_text_deterministically() -> None:
+    first = {n.id: n.text_hash for n in load_corpus_file(FIXTURE)}
+    second = {n.id: n.text_hash for n in load_corpus_file(FIXTURE)}
+    assert first == second
+    assert all(len(h) == 64 for h in first.values())
+```
+
+- [ ] **Step 3: Run the test to verify it fails**
+
+Run: `python -m pytest tests/core/corpus/test_loader.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.corpus.loader'`
+
+- [ ] **Step 4: Write the schema**
+
+Create `packages/core/corpus/schema.py`:
+
+```python
+from datetime import date
+
+from pydantic import BaseModel
+
+
+class RawNode(BaseModel):
+    id: str
+    label: str
+    text: str
+    children: list["RawNode"] = []
+
+
+class CorpusFile(BaseModel):
+    instrument: str
+    id_prefix: str
+    citation_suffix: str
+    effective_from: date
+    effective_to: date | None = None
+    nodes: list[RawNode]
+```
+
+- [ ] **Step 5: Write the loader**
+
+Create `packages/core/corpus/loader.py`:
+
+```python
+import hashlib
+from pathlib import Path
+
+import yaml
+
+from packages.core.corpus.models import CorpusNode
+from packages.core.corpus.schema import CorpusFile, RawNode
+
+
+def _hash(text: str) -> str:
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+def _flatten(
+    raw: RawNode,
+    parent_id: str | None,
+    prefix: str,
+    spec: CorpusFile,
+    out: list[CorpusNode],
+) -> None:
+    node_id = f"{prefix}/{raw.id}"
+    out.append(
+        CorpusNode(
+            id=node_id,
+            instrument=spec.instrument,
+            citation_label=f"{raw.label}, {spec.citation_suffix}",
+            text=raw.text.strip(),
+            text_hash=_hash(raw.text),
+            effective_from=spec.effective_from,
+            effective_to=spec.effective_to,
+            parent_id=parent_id,
+        )
+    )
+    for child in raw.children:
+        _flatten(child, node_id, node_id, spec, out)
+
+
+def load_corpus_file(path: Path) -> list[CorpusNode]:
+    spec = CorpusFile.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+    out: list[CorpusNode] = []
+    for raw in spec.nodes:
+        _flatten(raw, None, spec.id_prefix, spec, out)
+    return out
+
+
+def load_corpus_dir(directory: Path) -> list[CorpusNode]:
+    nodes: list[CorpusNode] = []
+    for path in sorted(directory.glob("*.yaml")):
+        nodes.extend(load_corpus_file(path))
+    seen: set[str] = set()
+    for node in nodes:
+        if node.id in seen:
+            raise ValueError(f"duplicate corpus node id: {node.id}")
+        seen.add(node.id)
+    return nodes
+```
+
+- [ ] **Step 6: Run the tests to verify they pass**
+
+Run: `python -m pytest tests/core/corpus/test_loader.py -v`
+Expected: 5 passed
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add corpus-data packages/core/corpus/schema.py packages/core/corpus/loader.py tests/core/corpus/test_loader.py
+git commit -m "feat: add corpus YAML schema and hierarchical loader"
+```
+
+---
+
+### Task 6: Citation resolver that fails closed
+
+This is the safety gate. Drafting emits node IDs; this renders labels. An
+unresolvable or not-in-force ID must raise, never degrade.
+
+**Files:**
+- Create: `packages/core/corpus/resolver.py`
+- Test: `tests/core/corpus/test_resolver.py`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/core/corpus/test_resolver.py`:
+
+```python
+from datetime import date
+
+import pytest
+
+from packages.core.corpus.models import CorpusNode
+from packages.core.corpus.resolver import (
+    CitationResolutionError,
+    InMemoryCitationResolver,
+)
+
+
+def _node(node_id: str, frm: date, to: date | None = None) -> CorpusNode:
+    return CorpusNode(
+        id=node_id,
+        instrument="act",
+        citation_label=f"Label for {node_id}",
+        text="text",
+        text_hash="h",
+        effective_from=frm,
+        effective_to=to,
+        parent_id=None,
+    )
+
+
+RESOLVER = InMemoryCitationResolver(
+    [
+        _node("RERA_ACT_2016/s18", date(2016, 5, 1)),
+        _node("OLD_RULE/r5", date(2016, 5, 1), date(2019, 1, 1)),
+    ]
+)
+
+
+def test_resolves_in_force_citation() -> None:
+    label = RESOLVER.resolve("RERA_ACT_2016/s18", as_of=date(2024, 1, 1))
+    assert label == "Label for RERA_ACT_2016/s18"
+
+
+def test_unknown_id_raises() -> None:
+    with pytest.raises(CitationResolutionError, match="unknown corpus node"):
+        RESOLVER.resolve("RERA_ACT_2016/s99", as_of=date(2024, 1, 1))
+
+
+def test_not_yet_in_force_raises() -> None:
+    with pytest.raises(CitationResolutionError, match="not in force"):
+        RESOLVER.resolve("RERA_ACT_2016/s18", as_of=date(2015, 1, 1))
+
+
+def test_repealed_provision_raises() -> None:
+    with pytest.raises(CitationResolutionError, match="not in force"):
+        RESOLVER.resolve("OLD_RULE/r5", as_of=date(2020, 1, 1))
+
+
+def test_resolve_all_reports_every_failure() -> None:
+    with pytest.raises(CitationResolutionError) as exc:
+        RESOLVER.resolve_all(
+            ["RERA_ACT_2016/s18", "BAD/1", "BAD/2"], as_of=date(2024, 1, 1)
+        )
+    assert "BAD/1" in str(exc.value)
+    assert "BAD/2" in str(exc.value)
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `python -m pytest tests/core/corpus/test_resolver.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.corpus.resolver'`
+
+- [ ] **Step 3: Write the implementation**
+
+Create `packages/core/corpus/resolver.py`:
+
+```python
+from collections.abc import Iterable, Sequence
+from datetime import date
+
+from packages.core.corpus.models import CorpusNode
+
+
+class CitationResolutionError(Exception):
+    """Raised when a citation cannot be resolved. Never caught in drafting."""
+
+
+class InMemoryCitationResolver:
+    def __init__(self, nodes: Iterable[CorpusNode]) -> None:
+        self._nodes = {node.id: node for node in nodes}
+
+    def resolve(self, node_id: str, *, as_of: date) -> str:
+        node = self._nodes.get(node_id)
+        if node is None:
+            raise CitationResolutionError(f"unknown corpus node: {node_id}")
+        if as_of < node.effective_from:
+            raise CitationResolutionError(
+                f"{node_id} not in force on {as_of.isoformat()} "
+                f"(effective from {node.effective_from.isoformat()})"
+            )
+        if node.effective_to is not None and as_of >= node.effective_to:
+            raise CitationResolutionError(
+                f"{node_id} not in force on {as_of.isoformat()} "
+                f"(ceased {node.effective_to.isoformat()})"
+            )
+        return node.citation_label
+
+    def resolve_all(self, node_ids: Sequence[str], *, as_of: date) -> list[str]:
+        labels: list[str] = []
+        failures: list[str] = []
+        for node_id in node_ids:
+            try:
+                labels.append(self.resolve(node_id, as_of=as_of))
+            except CitationResolutionError as err:
+                failures.append(str(err))
+        if failures:
+            raise CitationResolutionError("; ".join(failures))
+        return labels
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+Run: `python -m pytest tests/core/corpus/test_resolver.py -v`
+Expected: 5 passed
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add packages/core/corpus/resolver.py tests/core/corpus/test_resolver.py
+git commit -m "feat: add citation resolver that fails closed on unresolvable IDs"
+```
+
+---
+
+### Task 7: MCLR rate table
+
+**Files:**
+- Create: `packages/core/relief/__init__.py`, `packages/core/relief/models.py`
+- Create: `alembic/versions/0002_mclr_rates.py` (autogenerated)
+- Test: `tests/core/relief/test_models.py`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/core/relief/test_models.py`:
+
+```python
+from datetime import date
+from decimal import Decimal
+
+from packages.core.db import session_scope
+from packages.core.relief.models import MclrRate
+
+
+def test_mclr_rate_roundtrip() -> None:
+    with session_scope() as session:
+        session.merge(
+            MclrRate(
+                effective_from=date(2021, 1, 1),
+                annual_rate=Decimal("0.1000"),
+                source="SBI highest MCLR",
+            )
+        )
+
+    with session_scope() as session:
+        row = session.get(MclrRate, date(2021, 1, 1))
+        assert row is not None
+        assert row.annual_rate == Decimal("0.1000")
+        session.delete(row)
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `python -m pytest tests/core/relief/test_models.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.relief'`
+
+- [ ] **Step 3: Write the model**
+
+Create `packages/core/relief/models.py`:
+
+```python
+from datetime import date
+from decimal import Decimal
+
+from sqlalchemy import Date, Numeric, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+from packages.core.db import Base
+
+
+class MclrRate(Base):
+    """SBI highest MCLR, effective from a date until the next row supersedes it."""
+
+    __tablename__ = "mclr_rates"
+
+    effective_from: Mapped[date] = mapped_column(Date, primary_key=True)
+    annual_rate: Mapped[Decimal] = mapped_column(Numeric(6, 4))
+    source: Mapped[str] = mapped_column(String(256))
+```
+
+Create empty `packages/core/relief/__init__.py` and `tests/core/relief/__init__.py`.
+
+- [ ] **Step 4: Generate and apply the migration**
+
+Run: `alembic revision --autogenerate -m "mclr_rates"`
+Then: `alembic upgrade head`
+Expected: `mclr_rates` table created
+
+- [ ] **Step 5: Run the test to verify it passes**
+
+Run: `python -m pytest tests/core/relief/test_models.py -v`
+Expected: PASS
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add packages/core/relief alembic/versions tests/core/relief
+git commit -m "feat: add MCLR rate table"
+```
+
+---
+
+### Task 8: Rate-period splitting
+
+Pure function, no database. Splits a date span into contiguous periods, each with
+the annual rate in force. This is where MCLR movement is handled.
+
+**Files:**
+- Create: `packages/core/relief/rate_periods.py`
+- Test: `tests/core/relief/test_rate_periods.py`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/core/relief/test_rate_periods.py`:
+
+```python
+from datetime import date
+from decimal import Decimal
+
+import pytest
+
+from packages.core.relief.rate_periods import (
+    RateChange,
+    RatePeriod,
+    split_into_rate_periods,
+)
+
+RATES = [
+    RateChange(effective_from=date(2020, 1, 1), mclr=Decimal("0.1000")),
+    RateChange(effective_from=date(2021, 7, 1), mclr=Decimal("0.1100")),
+]
+SPREAD = Decimal("0.02")
+
+
+def test_single_period_when_no_rate_change_in_span() -> None:
+    periods = split_into_rate_periods(
+        date(2021, 1, 1), date(2021, 7, 1), RATES, SPREAD
+    )
+    assert periods == [
+        RatePeriod(date(2021, 1, 1), date(2021, 7, 1), Decimal("0.1200"))
+    ]
+
+
+def test_splits_at_rate_change() -> None:
+    periods = split_into_rate_periods(
+        date(2021, 1, 1), date(2022, 1, 1), RATES, SPREAD
+    )
+    assert periods == [
+        RatePeriod(date(2021, 1, 1), date(2021, 7, 1), Decimal("0.1200")),
+        RatePeriod(date(2021, 7, 1), date(2022, 1, 1), Decimal("0.1300")),
+    ]
+
+
+def test_periods_are_contiguous_and_cover_the_span() -> None:
+    periods = split_into_rate_periods(
+        date(2021, 1, 1), date(2022, 1, 1), RATES, SPREAD
+    )
+    assert periods[0].start == date(2021, 1, 1)
+    assert periods[-1].end == date(2022, 1, 1)
+    for earlier, later in zip(periods, periods[1:], strict=True):
+        assert earlier.end == later.start
+
+
+def test_empty_span_returns_no_periods() -> None:
+    assert split_into_rate_periods(date(2021, 1, 1), date(2021, 1, 1), RATES, SPREAD) == []
+
+
+def test_end_before_start_raises() -> None:
+    with pytest.raises(ValueError, match="end must not precede start"):
+        split_into_rate_periods(date(2021, 6, 1), date(2021, 1, 1), RATES, SPREAD)
+
+
+def test_span_starting_before_first_known_rate_raises() -> None:
+    with pytest.raises(ValueError, match="no MCLR rate known"):
+        split_into_rate_periods(date(2019, 1, 1), date(2020, 6, 1), RATES, SPREAD)
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `python -m pytest tests/core/relief/test_rate_periods.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.relief.rate_periods'`
+
+- [ ] **Step 3: Write the implementation**
+
+Create `packages/core/relief/rate_periods.py`:
+
+```python
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+
+
+@dataclass(frozen=True)
+class RateChange:
+    """An MCLR value in force from `effective_from` until the next change."""
+
+    effective_from: date
+    mclr: Decimal
+
+
+@dataclass(frozen=True)
+class RatePeriod:
+    """Half-open interval [start, end) carrying one applicable annual rate."""
+
+    start: date
+    end: date
+    annual_rate: Decimal
+
+    @property
+    def days(self) -> int:
+        return (self.end - self.start).days
+
+
+def split_into_rate_periods(
+    start: date,
+    end: date,
+    rates: Sequence[RateChange],
+    spread: Decimal,
+) -> list[RatePeriod]:
+    if end < start:
+        raise ValueError("end must not precede start")
+    if start == end:
+        return []
+    if not rates:
+        raise ValueError("no MCLR rate known for the requested span")
+
+    ordered = sorted(rates, key=lambda r: r.effective_from)
+    if start < ordered[0].effective_from:
+        raise ValueError(
+            f"no MCLR rate known on {start.isoformat()}; "
+            f"earliest known is {ordered[0].effective_from.isoformat()}"
+        )
+
+    boundaries = [start]
+    boundaries.extend(r.effective_from for r in ordered if start < r.effective_from < end)
+    boundaries.append(end)
+
+    periods: list[RatePeriod] = []
+    for period_start, period_end in zip(boundaries, boundaries[1:], strict=True):
+        applicable = max(
+            (r for r in ordered if r.effective_from <= period_start),
+            key=lambda r: r.effective_from,
+        )
+        periods.append(
+            RatePeriod(period_start, period_end, applicable.mclr + spread)
+        )
+    return periods
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+Run: `python -m pytest tests/core/relief/test_rate_periods.py -v`
+Expected: 6 passed
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add packages/core/relief/rate_periods.py tests/core/relief/test_rate_periods.py
+git commit -m "feat: split date spans into MCLR rate periods"
+```
+
+---
+
+### Task 9: Per-tranche interest calculator
+
+Interest accrues on each payment tranche from its own payment date, across
+successive rate periods. Actual/365 day count. Emits a full working.
+
+**Files:**
+- Create: `packages/core/relief/interest.py`
+- Test: `tests/core/relief/test_interest.py`
+
+- [ ] **Step 1: Write the failing test**
+
+Expected values below are hand-computed. `1,000,000 x 12% x 365/365 = 120,000.00`.
+For the split case: `1,000,000 x 12% x 181/365 = 59,506.85` plus
+`1,000,000 x 13% x 184/365 = 65,534.25`, totalling `125,041.10`.
+
+Create `tests/core/relief/test_interest.py`:
+
+```python
+from datetime import date
+from decimal import Decimal
+
+import pytest
+
+from packages.core.relief.interest import Tranche, compute_interest
+from packages.core.relief.rate_periods import RateChange
+
+FLAT = [RateChange(effective_from=date(2020, 1, 1), mclr=Decimal("0.1000"))]
+STEPPED = [
+    RateChange(effective_from=date(2020, 1, 1), mclr=Decimal("0.1000")),
+    RateChange(effective_from=date(2021, 7, 1), mclr=Decimal("0.1100")),
+]
+SPREAD = Decimal("0.02")
+
+
+def test_single_tranche_flat_rate_full_year() -> None:
+    result = compute_interest(
+        tranches=[Tranche(paid_on=date(2021, 1, 1), amount=Decimal("1000000"))],
+        until=date(2022, 1, 1),
+        rates=FLAT,
+        spread=SPREAD,
+    )
+    assert result.total_interest == Decimal("120000.00")
+    assert result.total_principal == Decimal("1000000")
+
+
+def test_single_tranche_across_rate_change() -> None:
+    result = compute_interest(
+        tranches=[Tranche(paid_on=date(2021, 1, 1), amount=Decimal("1000000"))],
+        until=date(2022, 1, 1),
+        rates=STEPPED,
+        spread=SPREAD,
+    )
+    assert result.total_interest == Decimal("125041.10")
+
+
+def test_working_shows_every_rate_period() -> None:
+    result = compute_interest(
+        tranches=[Tranche(paid_on=date(2021, 1, 1), amount=Decimal("1000000"))],
+        until=date(2022, 1, 1),
+        rates=STEPPED,
+        spread=SPREAD,
+    )
+    assert len(result.lines) == 2
+    assert result.lines[0].days == 181
+    assert result.lines[0].annual_rate == Decimal("0.1200")
+    assert result.lines[0].interest == Decimal("59506.85")
+    assert result.lines[1].days == 184
+    assert result.lines[1].annual_rate == Decimal("0.1300")
+    assert result.lines[1].interest == Decimal("65534.25")
+
+
+def test_multiple_tranches_sum() -> None:
+    result = compute_interest(
+        tranches=[
+            Tranche(paid_on=date(2021, 1, 1), amount=Decimal("1000000")),
+            Tranche(paid_on=date(2021, 1, 1), amount=Decimal("1000000")),
+        ],
+        until=date(2022, 1, 1),
+        rates=FLAT,
+        spread=SPREAD,
+    )
+    assert result.total_interest == Decimal("240000.00")
+    assert result.total_principal == Decimal("2000000")
+
+
+def test_tranche_paid_after_cutoff_accrues_nothing() -> None:
+    result = compute_interest(
+        tranches=[Tranche(paid_on=date(2023, 1, 1), amount=Decimal("500000"))],
+        until=date(2022, 1, 1),
+        rates=FLAT,
+        spread=SPREAD,
+    )
+    assert result.total_interest == Decimal("0.00")
+    assert result.lines == []
+
+
+def test_negative_amount_raises() -> None:
+    with pytest.raises(ValueError, match="tranche amount must be positive"):
+        compute_interest(
+            tranches=[Tranche(paid_on=date(2021, 1, 1), amount=Decimal("-1"))],
+            until=date(2022, 1, 1),
+            rates=FLAT,
+            spread=SPREAD,
+        )
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `python -m pytest tests/core/relief/test_interest.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.relief.interest'`
+
+- [ ] **Step 3: Write the implementation**
+
+Create `packages/core/relief/interest.py`:
+
+```python
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
+
+from packages.core.relief.rate_periods import RateChange, split_into_rate_periods
+
+DAY_COUNT_BASIS = Decimal("365")
+PAISA = Decimal("0.01")
+
+
+@dataclass(frozen=True)
+class Tranche:
+    paid_on: date
+    amount: Decimal
+
+
+@dataclass(frozen=True)
+class InterestLine:
+    """One tranche's accrual across one rate period — an annexable working."""
+
+    paid_on: date
+    principal: Decimal
+    start: date
+    end: date
+    days: int
+    annual_rate: Decimal
+    interest: Decimal
+
+
+@dataclass(frozen=True)
+class InterestComputation:
+    total_principal: Decimal
+    total_interest: Decimal
+    until: date
+    lines: list[InterestLine] = field(default_factory=list)
+
+
+def _round(value: Decimal) -> Decimal:
+    return value.quantize(PAISA, rounding=ROUND_HALF_UP)
+
+
+def compute_interest(
+    *,
+    tranches: Sequence[Tranche],
+    until: date,
+    rates: Sequence[RateChange],
+    spread: Decimal,
+) -> InterestComputation:
+    for tranche in tranches:
+        if tranche.amount <= 0:
+            raise ValueError("tranche amount must be positive")
+
+    lines: list[InterestLine] = []
+    for tranche in tranches:
+        if tranche.paid_on >= until:
+            continue
+        for period in split_into_rate_periods(tranche.paid_on, until, rates, spread):
+            interest = _round(
+                tranche.amount
+                * period.annual_rate
+                * Decimal(period.days)
+                / DAY_COUNT_BASIS
+            )
+            lines.append(
+                InterestLine(
+                    paid_on=tranche.paid_on,
+                    principal=tranche.amount,
+                    start=period.start,
+                    end=period.end,
+                    days=period.days,
+                    annual_rate=period.annual_rate,
+                    interest=interest,
+                )
+            )
+
+    return InterestComputation(
+        total_principal=sum((t.amount for t in tranches), Decimal("0")),
+        total_interest=_round(sum((line.interest for line in lines), Decimal("0"))),
+        until=until,
+        lines=lines,
+    )
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+Run: `python -m pytest tests/core/relief/test_interest.py -v`
+Expected: 6 passed
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add packages/core/relief/interest.py tests/core/relief/test_interest.py
+git commit -m "feat: add per-tranche interest calculator with full working"
+```
+
+---
+
+### Task 10: Possession delay computation
+
+**Files:**
+- Create: `packages/core/relief/delay.py`
+- Test: `tests/core/relief/test_delay.py`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/core/relief/test_delay.py`:
+
+```python
+from datetime import date
+
+import pytest
+
+from packages.core.relief.delay import DelayStatus, compute_delay
+
+
+def test_delay_measured_from_promised_date_plus_grace() -> None:
+    result = compute_delay(
+        promised_date=date(2020, 12, 31),
+        grace_period_months=6,
+        possession_given_on=None,
+        as_of=date(2022, 6, 30),
+    )
+    assert result.status is DelayStatus.DELAYED
+    assert result.effective_due_date == date(2021, 6, 30)
+    assert result.delay_days == 365
+
+
+def test_no_delay_before_effective_due_date() -> None:
+    result = compute_delay(
+        promised_date=date(2025, 12, 31),
+        grace_period_months=0,
+        possession_given_on=None,
+        as_of=date(2024, 1, 1),
+    )
+    assert result.status is DelayStatus.NOT_YET_DUE
+    assert result.delay_days == 0
+
+
+def test_possession_given_late_measures_to_handover() -> None:
+    result = compute_delay(
+        promised_date=date(2021, 1, 1),
+        grace_period_months=0,
+        possession_given_on=date(2022, 1, 1),
+        as_of=date(2024, 1, 1),
+    )
+    assert result.status is DelayStatus.DELIVERED_LATE
+    assert result.delay_days == 365
+
+
+def test_possession_given_on_time() -> None:
+    result = compute_delay(
+        promised_date=date(2021, 1, 1),
+        grace_period_months=0,
+        possession_given_on=date(2020, 12, 1),
+        as_of=date(2024, 1, 1),
+    )
+    assert result.status is DelayStatus.DELIVERED_ON_TIME
+    assert result.delay_days == 0
+
+
+def test_grace_period_month_arithmetic_clamps_to_month_end() -> None:
+    result = compute_delay(
+        promised_date=date(2020, 8, 31),
+        grace_period_months=6,
+        possession_given_on=None,
+        as_of=date(2021, 3, 1),
+    )
+    assert result.effective_due_date == date(2021, 2, 28)
+
+
+def test_negative_grace_period_raises() -> None:
+    with pytest.raises(ValueError, match="grace period must not be negative"):
+        compute_delay(
+            promised_date=date(2021, 1, 1),
+            grace_period_months=-1,
+            possession_given_on=None,
+            as_of=date(2022, 1, 1),
+        )
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `python -m pytest tests/core/relief/test_delay.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.relief.delay'`
+
+- [ ] **Step 3: Write the implementation**
+
+Create `packages/core/relief/delay.py`:
+
+```python
+import calendar
+from dataclasses import dataclass
+from datetime import date
+from enum import Enum
+
+
+class DelayStatus(Enum):
+    NOT_YET_DUE = "not_yet_due"
+    DELAYED = "delayed"
+    DELIVERED_LATE = "delivered_late"
+    DELIVERED_ON_TIME = "delivered_on_time"
+
+
+@dataclass(frozen=True)
+class DelayResult:
+    status: DelayStatus
+    effective_due_date: date
+    delay_days: int
+    measured_to: date
+
+
+def add_months(anchor: date, months: int) -> date:
+    """Add calendar months, clamping to the last valid day of the target month."""
+    total = anchor.month - 1 + months
+    year = anchor.year + total // 12
+    month = total % 12 + 1
+    day = min(anchor.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def compute_delay(
+    *,
+    promised_date: date,
+    grace_period_months: int,
+    possession_given_on: date | None,
+    as_of: date,
+) -> DelayResult:
+    if grace_period_months < 0:
+        raise ValueError("grace period must not be negative")
+
+    due = add_months(promised_date, grace_period_months)
+
+    if possession_given_on is not None:
+        if possession_given_on <= due:
+            return DelayResult(DelayStatus.DELIVERED_ON_TIME, due, 0, possession_given_on)
+        return DelayResult(
+            DelayStatus.DELIVERED_LATE,
+            due,
+            (possession_given_on - due).days,
+            possession_given_on,
+        )
+
+    if as_of <= due:
+        return DelayResult(DelayStatus.NOT_YET_DUE, due, 0, as_of)
+    return DelayResult(DelayStatus.DELAYED, due, (as_of - due).days, as_of)
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+Run: `python -m pytest tests/core/relief/test_delay.py -v`
+Expected: 6 passed
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add packages/core/relief/delay.py tests/core/relief/test_delay.py
+git commit -m "feat: add possession delay computation with grace period handling"
+```
+
+---
+
+### Task 11: Golden-case fixture harness
+
+The regression suite that lets you change prompts and corpus without silently
+breaking relief figures. A rupee of drift fails CI.
+
+**Files:**
+- Create: `tests/fixtures/cases/case_001_flat_rate.yaml`
+- Create: `tests/golden/test_golden_cases.py`
+- Test: same file
+
+- [ ] **Step 1: Create the fixture**
+
+Create `tests/fixtures/cases/case_001_flat_rate.yaml`:
+
+```yaml
+name: "Flat-rate delay, single tranche"
+description: >-
+  One payment of Rs 10,00,000 made 2021-01-01. Promised possession 2020-12-31
+  with a 6 month grace period. No possession as of 2022-01-01.
+inputs:
+  promised_date: 2020-12-31
+  grace_period_months: 6
+  possession_given_on: null
+  as_of: 2022-01-01
+  spread: "0.02"
+  rates:
+    - effective_from: 2020-01-01
+      mclr: "0.1000"
+  tranches:
+    - paid_on: 2021-01-01
+      amount: "1000000"
+expected:
+  delay_status: delayed
+  effective_due_date: 2021-06-30
+  delay_days: 185
+  total_principal: "1000000"
+  total_interest: "120000.00"
+```
+
+- [ ] **Step 2: Write the failing test**
+
+Create `tests/golden/test_golden_cases.py`:
+
+```python
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+import yaml
+
+from packages.core.relief.delay import compute_delay
+from packages.core.relief.interest import Tranche, compute_interest
+from packages.core.relief.rate_periods import RateChange
+
+CASE_DIR = Path("tests/fixtures/cases")
+CASE_FILES = sorted(CASE_DIR.glob("*.yaml"))
+
+
+def _load(path: Path) -> dict:
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("path", CASE_FILES, ids=lambda p: p.stem)
+def test_golden_case(path: Path) -> None:
+    case = _load(path)
+    inputs, expected = case["inputs"], case["expected"]
+
+    delay = compute_delay(
+        promised_date=inputs["promised_date"],
+        grace_period_months=inputs["grace_period_months"],
+        possession_given_on=inputs["possession_given_on"],
+        as_of=inputs["as_of"],
+    )
+    assert delay.status.value == expected["delay_status"]
+    assert delay.effective_due_date == expected["effective_due_date"]
+    assert delay.delay_days == expected["delay_days"]
+
+    interest = compute_interest(
+        tranches=[
+            Tranche(paid_on=t["paid_on"], amount=Decimal(t["amount"]))
+            for t in inputs["tranches"]
+        ],
+        until=inputs["as_of"],
+        rates=[
+            RateChange(effective_from=r["effective_from"], mclr=Decimal(r["mclr"]))
+            for r in inputs["rates"]
+        ],
+        spread=Decimal(inputs["spread"]),
+    )
+    assert interest.total_principal == Decimal(expected["total_principal"])
+    assert interest.total_interest == Decimal(expected["total_interest"])
+
+
+def test_at_least_one_golden_case_exists() -> None:
+    assert CASE_FILES, "golden case suite must not be empty"
+
+
+def test_fixture_dates_parse_as_dates() -> None:
+    case = _load(CASE_FILES[0])
+    assert isinstance(case["inputs"]["promised_date"], date)
+```
+
+- [ ] **Step 3: Run the test to verify it fails**
+
+Run: `python -m pytest tests/golden/test_golden_cases.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'tests.golden'` (create
+`tests/golden/__init__.py`), then the parametrised case should PASS once the
+package exists, since Tasks 9 and 10 are already implemented.
+
+- [ ] **Step 4: Create the package marker and re-run**
+
+Run: `touch tests/golden/__init__.py && python -m pytest tests/golden -v`
+Expected: 3 passed
+
+- [ ] **Step 5: Verify the harness actually catches drift**
+
+Temporarily change `expected.total_interest` in the fixture to `"120001.00"`.
+Run: `python -m pytest tests/golden -v`
+Expected: FAIL. **Revert the fixture.** This step proves the guard works — do not
+skip it.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add tests/fixtures tests/golden
+git commit -m "test: add golden-case harness guarding relief computations"
+```
+
+---
+
+### Task 12: Stage 0 triage service
+
+Free tier: no documents, no LLM on the critical path. Composes the deterministic
+pieces into the product's public surface.
+
+**Files:**
+- Create: `packages/core/triage.py`
+- Modify: `apps/api/main.py`
+- Test: `tests/core/test_triage.py`, `tests/api/test_triage_endpoint.py`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/core/test_triage.py`:
+
+```python
+from datetime import date
+from decimal import Decimal
+
+from packages.core.relief.rate_periods import RateChange
+from packages.core.triage import TriageInput, run_triage
+
+RATES = [RateChange(effective_from=date(2020, 1, 1), mclr=Decimal("0.1000"))]
+
+
+def test_triage_flags_delay_and_indicative_interest() -> None:
+    result = run_triage(
+        TriageInput(
+            rera_no="P51700000001",
+            promised_date=date(2020, 12, 31),
+            grace_period_months=6,
+            possession_given_on=None,
+            total_paid=Decimal("1000000"),
+            first_payment_on=date(2021, 1, 1),
+            as_of=date(2022, 1, 1),
+        ),
+        rates=RATES,
+        spread=Decimal("0.02"),
+    )
+    assert result.is_delayed is True
+    assert result.delay_days == 185
+    assert result.indicative_interest == Decimal("120000.00")
+    assert "mh.s18.possession_delay" in result.candidate_modules
+
+
+def test_triage_reports_no_delay_when_not_yet_due() -> None:
+    result = run_triage(
+        TriageInput(
+            rera_no="P51700000001",
+            promised_date=date(2030, 1, 1),
+            grace_period_months=0,
+            possession_given_on=None,
+            total_paid=Decimal("1000000"),
+            first_payment_on=date(2021, 1, 1),
+            as_of=date(2022, 1, 1),
+        ),
+        rates=RATES,
+        spread=Decimal("0.02"),
+    )
+    assert result.is_delayed is False
+    assert result.indicative_interest == Decimal("0.00")
+    assert result.candidate_modules == []
+
+
+def test_triage_always_returns_the_document_checklist() -> None:
+    result = run_triage(
+        TriageInput(
+            rera_no="P51700000001",
+            promised_date=date(2020, 12, 31),
+            grace_period_months=0,
+            possession_given_on=None,
+            total_paid=Decimal("1000000"),
+            first_payment_on=date(2021, 1, 1),
+            as_of=date(2022, 1, 1),
+        ),
+        rates=RATES,
+        spread=Decimal("0.02"),
+    )
+    assert "Registered agreement for sale" in result.document_checklist
+    assert result.disclaimer.startswith("This is not legal advice")
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `python -m pytest tests/core/test_triage.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.triage'`
+
+- [ ] **Step 3: Write the implementation**
+
+Create `packages/core/triage.py`:
+
+```python
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
+
+from packages.core.relief.delay import DelayStatus, compute_delay
+from packages.core.relief.interest import Tranche, compute_interest
+from packages.core.relief.rate_periods import RateChange
+
+DISCLAIMER = (
+    "This is not legal advice. RERA AI is a self-help document preparation and "
+    "information tool. Figures shown are indicative and based only on the "
+    "information you provided."
+)
+
+DOCUMENT_CHECKLIST = [
+    "Registered agreement for sale",
+    "All payment receipts and bank statements",
+    "Allotment letter",
+    "Builder correspondence (email and WhatsApp)",
+    "Brochure and advertisements relied on",
+    "Possession letter or occupancy certificate, if received",
+]
+
+
+@dataclass(frozen=True)
+class TriageInput:
+    rera_no: str
+    promised_date: date
+    grace_period_months: int
+    possession_given_on: date | None
+    total_paid: Decimal
+    first_payment_on: date
+    as_of: date
+
+
+@dataclass(frozen=True)
+class TriageResult:
+    is_delayed: bool
+    delay_days: int
+    effective_due_date: date
+    indicative_interest: Decimal
+    candidate_modules: list[str] = field(default_factory=list)
+    document_checklist: list[str] = field(default_factory=lambda: list(DOCUMENT_CHECKLIST))
+    disclaimer: str = DISCLAIMER
+
+
+def run_triage(
+    data: TriageInput,
+    *,
+    rates: Sequence[RateChange],
+    spread: Decimal,
+) -> TriageResult:
+    delay = compute_delay(
+        promised_date=data.promised_date,
+        grace_period_months=data.grace_period_months,
+        possession_given_on=data.possession_given_on,
+        as_of=data.as_of,
+    )
+    is_delayed = delay.status in (DelayStatus.DELAYED, DelayStatus.DELIVERED_LATE)
+
+    if not is_delayed:
+        return TriageResult(
+            is_delayed=False,
+            delay_days=0,
+            effective_due_date=delay.effective_due_date,
+            indicative_interest=Decimal("0.00"),
+            candidate_modules=[],
+        )
+
+    interest = compute_interest(
+        tranches=[Tranche(paid_on=data.first_payment_on, amount=data.total_paid)],
+        until=delay.measured_to,
+        rates=rates,
+        spread=spread,
+    )
+    return TriageResult(
+        is_delayed=True,
+        delay_days=delay.delay_days,
+        effective_due_date=delay.effective_due_date,
+        indicative_interest=interest.total_interest,
+        candidate_modules=["mh.s18.possession_delay"],
+    )
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+Run: `python -m pytest tests/core/test_triage.py -v`
+Expected: 3 passed
+
+- [ ] **Step 5: Write the failing endpoint test**
+
+Create `tests/api/test_triage_endpoint.py`:
+
+```python
+from fastapi.testclient import TestClient
+
+from apps.api.main import app
+
+client = TestClient(app)
+
+
+def test_triage_endpoint_returns_indicative_figures() -> None:
+    response = client.post(
+        "/v1/triage",
+        json={
+            "rera_no": "P51700000001",
+            "promised_date": "2020-12-31",
+            "grace_period_months": 6,
+            "possession_given_on": None,
+            "total_paid": "1000000",
+            "first_payment_on": "2021-01-01",
+            "as_of": "2022-01-01",
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["is_delayed"] is True
+    assert body["delay_days"] == 185
+    assert body["indicative_interest"] == "120000.00"
+    assert body["disclaimer"].startswith("This is not legal advice")
+```
+
+- [ ] **Step 6: Run it to verify it fails**
+
+Run: `python -m pytest tests/api/test_triage_endpoint.py -v`
+Expected: FAIL — 404, route not registered
+
+- [ ] **Step 7: Add the endpoint**
+
+Replace `apps/api/main.py` with:
+
+```python
+from datetime import date
+from decimal import Decimal
+
+from fastapi import FastAPI
+from pydantic import BaseModel
+
+from packages.core.relief.rate_periods import RateChange
+from packages.core.settings import settings
+from packages.core.triage import TriageInput, run_triage
+
+app = FastAPI(title="RERA AI API")
+
+# Seeded MCLR history. Task 7's table replaces this in Plan 2.
+_RATES = [RateChange(effective_from=date(2020, 1, 1), mclr=Decimal("0.1000"))]
+
+
+class TriageRequest(BaseModel):
+    rera_no: str
+    promised_date: date
+    grace_period_months: int
+    possession_given_on: date | None
+    total_paid: Decimal
+    first_payment_on: date
+    as_of: date
+
+
+class TriageResponse(BaseModel):
+    is_delayed: bool
+    delay_days: int
+    effective_due_date: date
+    indicative_interest: Decimal
+    candidate_modules: list[str]
+    document_checklist: list[str]
+    disclaimer: str
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/v1/triage", response_model=TriageResponse)
+def triage(request: TriageRequest) -> TriageResponse:
+    result = run_triage(
+        TriageInput(**request.model_dump()),
+        rates=_RATES,
+        spread=Decimal(settings.interest_spread_over_mclr),
+    )
+    return TriageResponse(**vars(result))
+```
+
+- [ ] **Step 8: Run the full suite**
+
+Run: `python -m pytest -v`
+Expected: all tests pass
+
+- [ ] **Step 9: Lint, type-check, and commit**
+
+```bash
+ruff check . && ruff format . && mypy packages apps
+git add packages/core/triage.py apps/api/main.py tests
+git commit -m "feat: add Stage 0 free triage service and endpoint"
+git push
+```
+
+- [ ] **Step 10: Confirm CI is green**
+
+Run: `gh run watch`
+Expected: `success`
+
+---
+
+## Definition of Done for Plan 1
+
+- [ ] `docker compose -f infra/docker-compose.yml up -d` brings up a healthy stack
+- [ ] `GET /health` returns `{"status": "ok"}`
+- [ ] `POST /v1/triage` returns indicative delay and interest figures
+- [ ] Corpus loads from YAML with stable hierarchical IDs and parent links
+- [ ] Citation resolver raises on unknown, not-yet-in-force, and repealed IDs
+- [ ] Interest is computed per tranche across MCLR rate periods, with a full working
+- [ ] Golden-case harness is proven to fail on a one-rupee drift
+- [ ] CI runs ruff, mypy, and pytest on every push, and is green
+
+## Parallel Non-Code Track
+
+These run alongside and have external lead times. Start them on day 1.
+
+- [ ] **Day 1** — Begin Pvt Ltd incorporation
+- [ ] **Day 1** — Begin DLT registration for OTP SMS (~2 week lead time)
+- [ ] **Day 1** — Register the domain
+- [ ] **Day 2** — Approach MahaRERA-practising advocates; brief and engage advocate #1
+- [ ] **Day 3** — Review MahaRERA robots.txt and terms of use; record findings in `docs/`
+- [ ] **Day 4** — Obtain current SBI highest MCLR history and seed `mclr_rates`
+- [ ] **Day 5** — Confirm the prescribed interest spread against current Maharashtra rules
+- [ ] **Day 8** — Obtain professional indemnity insurance quotes
+
+## Handoff to Plan 2
+
+Plan 2 (Ingestion & Document Processing) begins from a green Plan 1 and adds:
+upload with ClamAV scanning, R2 storage with per-case envelope encryption, PyMuPDF
+text extraction with PaddleOCR fallback, chunking, and the WhatsApp and `.eml`
+parsers.
