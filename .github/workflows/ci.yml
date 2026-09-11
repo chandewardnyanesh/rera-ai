@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push: {branches: [main]}
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: rera
+          POSTGRES_PASSWORD: rera
+          POSTGRES_DB: rera
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U rera"
+          --health-interval 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg://rera:rera@localhost:5432/rera
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: mypy packages apps
+      - run: pytest --cov=packages --cov-report=term-missing
