@@ -37,4 +37,5 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy packages apps
+      - run: alembic upgrade head
       - run: pytest --cov=packages --cov-report=term-missing
