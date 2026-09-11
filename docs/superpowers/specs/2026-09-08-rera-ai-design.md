@@ -278,14 +278,21 @@ it triages and explains rights and never drafts.
 
 ```sql
 CREATE TABLE corpus_nodes (
-  id             text PRIMARY KEY,   -- 'RERA_ACT_2016/s18/1/a'
-  instrument     text,               -- act | rules | regulations | circular
-  citation_label text,
-  text           text,
-  text_hash      text,
-  effective_from date,
-  effective_to   date,
-  embedding      vector(1024)
+  id             text NOT NULL,      -- 'RERA_ACT_2016/s18/1/a'
+  effective_from date NOT NULL,
+  effective_to   date,               -- NULL = still in force
+  instrument     text NOT NULL,      -- act | rules | regulations | circular
+  citation_label text NOT NULL,
+  text           text NOT NULL,
+  text_hash      text NOT NULL,      -- sha256 hex digest of `text`
+  parent_id      text,               -- parent provision's `id`; loader-validated,
+                                      -- not a FK because `id` alone is not unique
+  -- embedding   vector(1024)        -- arrives in a later plan
+  PRIMARY KEY (id, effective_from),
+  CHECK (effective_to IS NULL OR effective_to > effective_from),
+  CHECK (text_hash ~ '^[0-9a-f]{64}$'),
+  CHECK (instrument IN ('act', 'rules', 'regulations', 'circular')),
+  EXCLUDE USING gist (id WITH =, daterange(effective_from, effective_to) WITH &&)
 );
 
 CREATE TABLE orders (
@@ -296,10 +303,23 @@ CREATE TABLE orders (
 );
 ```
 
+Each row is a **version** of a provision, not the provision itself. Maharashtra
+Rules and MahaRERA regulations are amended by text substitution, so a single
+`(id, text)` pair per provision cannot represent an amendment without either
+overwriting the historical text or breaking citations made under the old text.
+Instead, an amendment inserts a new row with the same `id` and a later
+`effective_from`, and the previous row's `effective_to` is set to the amendment
+date; every historical version stays queryable under its original `id`. The
+`no_overlapping_versions` EXCLUDE constraint makes it a database-level
+invariant that two versions of the same `id` can never have overlapping
+`[effective_from, effective_to)` windows, so at most one version of a provision
+is ever in force on a given date.
+
 Drafting never emits a citation string. It emits a **corpus node ID**; the
-citation resolver renders the label. **If an ID does not resolve, or does not
-resolve as in force on the relevant date, the draft build fails.** A fabricated
-citation becomes a build error rather than a filed document.
+citation resolver looks up the version in force as of the relevant date and
+renders its label. **If an ID does not resolve, or does not resolve as in force
+on the relevant date, the draft build fails.** A fabricated citation becomes a
+build error rather than a filed document.
 
 The Act, state rules, regulations, circulars and published orders are government
 works and quasi-judicial decisions; s.52(1)(q) of the Copyright Act 1957 carves
