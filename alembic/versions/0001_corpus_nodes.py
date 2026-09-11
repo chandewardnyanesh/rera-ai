@@ -48,8 +48,9 @@ def upgrade() -> None:
     op.create_index("ix_corpus_nodes_parent_id", "corpus_nodes", ["parent_id"], unique=False)
     # ### end Alembic commands ###
     op.execute(
-        "ALTER TABLE corpus_nodes ADD CONSTRAINT no_overlapping_versions "
-        "EXCLUDE USING gist (id WITH =, daterange(effective_from, effective_to) WITH &&)"
+        "ALTER TABLE corpus_nodes ADD CONSTRAINT ex_corpus_nodes_no_overlapping_versions "
+        "EXCLUDE USING gist (id WITH =, daterange(effective_from, effective_to) WITH &&) "
+        "DEFERRABLE INITIALLY DEFERRED"
     )
 
 

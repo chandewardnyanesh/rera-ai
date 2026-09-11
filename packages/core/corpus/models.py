@@ -14,8 +14,12 @@ class CorpusNode(Base):
     A provision amended by text substitution gets a new row with the same `id`
     and a later `effective_from`; the previous row's `effective_to` is set to the
     amendment date. Versions of one `id` may never overlap — enforced in the
-    database by the `no_overlapping_versions` EXCLUDE constraint (created in the
-    migration, since SQLAlchemy cannot express it here).
+    database by the `ex_corpus_nodes_no_overlapping_versions` EXCLUDE constraint,
+    created in migration `0001` (deferred, so a loader can insert an amended
+    version and close out the old one in either order within one transaction).
+    Alembic autogenerate does not compare EXCLUDE constraints, so this constraint
+    is not declared here; the overlap test in `tests/core/corpus/test_models.py`
+    is its guard.
 
     `parent_id` names the parent provision's `id`. It is not a foreign key
     because `id` alone is not unique; the corpus loader validates it.
@@ -28,7 +32,7 @@ class CorpusNode(Base):
         ),
         CheckConstraint("text_hash ~ '^[0-9a-f]{64}$'", name="text_hash_is_sha256"),
         CheckConstraint(
-            "instrument IN ('act', 'rules', 'regulations', 'circular')",
+            "instrument IN (" + ", ".join(f"'{i}'" for i in INSTRUMENTS) + ")",
             name="known_instrument",
         ),
         Index("ix_corpus_nodes_parent_id", "parent_id"),

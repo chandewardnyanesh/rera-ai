@@ -30,7 +30,9 @@ def _node(text: str, frm: date, to: date | None = None, node_id: str = NODE_ID) 
 
 def _cleanup() -> None:
     with session_scope() as session:
-        session.execute(delete(CorpusNode).where(CorpusNode.id.like("TEST_%")))
+        session.execute(
+            delete(CorpusNode).where(CorpusNode.id.startswith("TEST_", autoescape=True))
+        )
 
 
 def test_corpus_node_roundtrip() -> None:
@@ -66,7 +68,7 @@ def test_amended_provision_keeps_both_versions() -> None:
 def test_overlapping_versions_are_rejected_by_the_database() -> None:
     try:
         with (
-            pytest.raises(IntegrityError, match="no_overlapping_versions"),
+            pytest.raises(IntegrityError, match="ex_corpus_nodes_no_overlapping_versions"),
             session_scope() as session,
         ):
             session.add(_node("Original text.", date(2016, 5, 1)))
@@ -79,5 +81,25 @@ def test_inverted_validity_window_is_rejected() -> None:
     try:
         with pytest.raises(IntegrityError, match="valid_window"), session_scope() as session:
             session.add(_node("Text.", date(2019, 1, 1), date(2016, 1, 1)))
+    finally:
+        _cleanup()
+
+
+def test_malformed_text_hash_is_rejected() -> None:
+    try:
+        with pytest.raises(IntegrityError, match="text_hash_is_sha256"), session_scope() as session:
+            node = _node("Text.", date(2016, 5, 1))
+            node.text_hash = "not-a-hash"
+            session.add(node)
+    finally:
+        _cleanup()
+
+
+def test_unknown_instrument_is_rejected() -> None:
+    try:
+        with pytest.raises(IntegrityError, match="known_instrument"), session_scope() as session:
+            node = _node("Text.", date(2016, 5, 1))
+            node.instrument = "blogpost"
+            session.add(node)
     finally:
         _cleanup()

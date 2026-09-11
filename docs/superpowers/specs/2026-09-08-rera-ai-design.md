@@ -277,6 +277,8 @@ it triages and explains rights and never drafts.
 ### 4.5 Corpus and citation integrity
 
 ```sql
+-- Prerequisite: CREATE EXTENSION btree_gist;  -- needed for `id WITH =` in a gist exclusion
+
 CREATE TABLE corpus_nodes (
   id             text NOT NULL,      -- 'RERA_ACT_2016/s18/1/a'
   effective_from date NOT NULL,
@@ -292,7 +294,9 @@ CREATE TABLE corpus_nodes (
   CHECK (effective_to IS NULL OR effective_to > effective_from),
   CHECK (text_hash ~ '^[0-9a-f]{64}$'),
   CHECK (instrument IN ('act', 'rules', 'regulations', 'circular')),
-  EXCLUDE USING gist (id WITH =, daterange(effective_from, effective_to) WITH &&)
+  CONSTRAINT ex_corpus_nodes_no_overlapping_versions
+    EXCLUDE USING gist (id WITH =, daterange(effective_from, effective_to) WITH &&)
+    DEFERRABLE INITIALLY DEFERRED
 );
 
 CREATE TABLE orders (
@@ -310,7 +314,7 @@ overwriting the historical text or breaking citations made under the old text.
 Instead, an amendment inserts a new row with the same `id` and a later
 `effective_from`, and the previous row's `effective_to` is set to the amendment
 date; every historical version stays queryable under its original `id`. The
-`no_overlapping_versions` EXCLUDE constraint makes it a database-level
+`ex_corpus_nodes_no_overlapping_versions` EXCLUDE constraint makes it a database-level
 invariant that two versions of the same `id` can never have overlapping
 `[effective_from, effective_to)` windows, so at most one version of a provision
 is ever in force on a given date.
