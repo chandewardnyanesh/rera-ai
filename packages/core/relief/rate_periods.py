@@ -31,6 +31,51 @@ class RatePeriod:
         return (self.end - self.start).days
 
 
+def validate_spread(spread: Decimal) -> None:
+    """Validate that `spread` is a `Decimal` within the plausible range.
+
+    Raises:
+        TypeError: if `spread` is not a `Decimal`.
+        ValueError: if `spread` is outside `[SPREAD_MIN, SPREAD_MAX]`.
+    """
+    if not isinstance(spread, Decimal):
+        raise TypeError(f"spread must be a Decimal, got {type(spread)!r}")
+    if not (SPREAD_MIN <= spread <= SPREAD_MAX):
+        raise ValueError(f"spread {spread} is outside plausible range [{SPREAD_MIN}, {SPREAD_MAX}]")
+
+
+def validate_rate_changes(rates: Sequence[RateChange]) -> None:
+    """Validate each `RateChange`'s types/range and reject duplicate dates.
+
+    Does not check for an empty sequence — callers decide what an empty
+    list of rates means for their span.
+
+    Raises:
+        TypeError: if any `RateChange.effective_from` is not exactly a
+            `datetime.date`; if any `RateChange.mclr` is not a `Decimal`.
+        ValueError: if any `RateChange.mclr` is outside
+            `[MCLR_MIN, MCLR_MAX]`; if `rates` contains two entries with the
+            same `effective_from` (an ambiguous, contradictory rate).
+    """
+    for rate in rates:
+        if type(rate.effective_from) is not date:
+            raise TypeError(
+                f"RateChange.effective_from must be a datetime.date, "
+                f"got {type(rate.effective_from)!r}"
+            )
+        if not isinstance(rate.mclr, Decimal):
+            raise TypeError(f"RateChange.mclr must be a Decimal, got {type(rate.mclr)!r}")
+        if not (MCLR_MIN <= rate.mclr <= MCLR_MAX):
+            raise ValueError(
+                f"mclr {rate.mclr} is outside plausible range [{MCLR_MIN}, {MCLR_MAX}]"
+            )
+
+    ordered = sorted(rates, key=lambda r: r.effective_from)
+    for earlier, later in pairwise(ordered):
+        if earlier.effective_from == later.effective_from:
+            raise ValueError(f"duplicate MCLR rate for {earlier.effective_from.isoformat()}")
+
+
 def split_into_rate_periods(
     start: date,
     end: date,
@@ -76,10 +121,7 @@ def split_into_rate_periods(
     if type(end) is not date:
         raise TypeError(f"end must be a datetime.date, got {type(end)!r}")
 
-    if not isinstance(spread, Decimal):
-        raise TypeError(f"spread must be a Decimal, got {type(spread)!r}")
-    if not (SPREAD_MIN <= spread <= SPREAD_MAX):
-        raise ValueError(f"spread {spread} is outside plausible range [{SPREAD_MIN}, {SPREAD_MAX}]")
+    validate_spread(spread)
 
     if end < start:
         raise ValueError("end must not precede start")
@@ -88,23 +130,9 @@ def split_into_rate_periods(
     if not rates:
         raise ValueError("no MCLR rate known for the requested span")
 
-    for rate in rates:
-        if type(rate.effective_from) is not date:
-            raise TypeError(
-                f"RateChange.effective_from must be a datetime.date, "
-                f"got {type(rate.effective_from)!r}"
-            )
-        if not isinstance(rate.mclr, Decimal):
-            raise TypeError(f"RateChange.mclr must be a Decimal, got {type(rate.mclr)!r}")
-        if not (MCLR_MIN <= rate.mclr <= MCLR_MAX):
-            raise ValueError(
-                f"mclr {rate.mclr} is outside plausible range [{MCLR_MIN}, {MCLR_MAX}]"
-            )
+    validate_rate_changes(rates)
 
     ordered = sorted(rates, key=lambda r: r.effective_from)
-    for earlier, later in pairwise(ordered):
-        if earlier.effective_from == later.effective_from:
-            raise ValueError(f"duplicate MCLR rate for {earlier.effective_from.isoformat()}")
 
     if start < ordered[0].effective_from:
         raise ValueError(

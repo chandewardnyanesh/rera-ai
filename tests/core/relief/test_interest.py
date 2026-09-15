@@ -212,3 +212,218 @@ def test_rounding_is_half_up_to_the_paisa() -> None:
     assert result.lines[0].annual_rate == Decimal("0.1000")
     # 1.25 * 0.10 * 73/365 = 0.025 exactly -> half-up rounds to 0.03
     assert result.lines[0].interest == Decimal("0.03")
+
+
+# --- accrue_from / stay-in-project delay interest ---
+
+
+def test_accrue_from_computes_delay_interest_from_due_date() -> None:
+    result = compute_interest(
+        tranches=[Tranche(paid_on=date(2021, 1, 1), amount=Decimal("1000000"))],
+        until=date(2022, 1, 1),
+        rates=FLAT,
+        spread=SPREAD,
+        accrue_from=date(2021, 7, 1),
+    )
+    assert len(result.lines) == 1
+    assert result.lines[0].start == date(2021, 7, 1)
+    assert result.lines[0].days == 184
+    # 1,000,000 * 0.12 * 184/365 = 60493.150684... -> half-up rounds to 60493.15
+    expected = (Decimal("1000000") * Decimal("0.1200") * Decimal(184) / Decimal("365")).quantize(
+        Decimal("0.01")
+    )
+    assert expected == Decimal("60493.15")
+    assert result.lines[0].interest == Decimal("60493.15")
+    assert result.total_interest == Decimal("60493.15")
+
+
+def test_tranche_paid_after_accrue_from_accrues_from_its_payment_date() -> None:
+    result = compute_interest(
+        tranches=[Tranche(paid_on=date(2021, 10, 1), amount=Decimal("300000"))],
+        until=date(2022, 1, 1),
+        rates=FLAT,
+        spread=SPREAD,
+        accrue_from=date(2021, 7, 1),
+    )
+    assert len(result.lines) == 1
+    assert result.lines[0].start == date(2021, 10, 1)
+
+
+def test_accrue_from_on_or_after_until_accrues_nothing() -> None:
+    result = compute_interest(
+        tranches=[Tranche(paid_on=date(2021, 1, 1), amount=Decimal("1000000"))],
+        until=date(2022, 1, 1),
+        rates=FLAT,
+        spread=SPREAD,
+        accrue_from=date(2022, 1, 1),
+    )
+    assert result.total_interest == Decimal("0.00")
+    assert result.lines == ()
+
+
+def test_datetime_accrue_from_is_rejected() -> None:
+    with pytest.raises(TypeError, match="accrue_from must be a datetime.date"):
+        compute_interest(
+            tranches=[Tranche(paid_on=date(2021, 1, 1), amount=Decimal("1000000"))],
+            until=date(2022, 1, 1),
+            rates=FLAT,
+            spread=SPREAD,
+            accrue_from=datetime(2021, 7, 1),  # type: ignore[arg-type]
+        )
+
+
+# --- Validation even when nothing accrues ---
+
+
+def test_bad_spread_is_rejected_even_when_nothing_accrues() -> None:
+    with pytest.raises(ValueError, match="outside plausible range"):
+        compute_interest(
+            tranches=[Tranche(paid_on=date(2023, 1, 1), amount=Decimal("500000"))],
+            until=date(2022, 1, 1),
+            rates=FLAT,
+            spread=Decimal("5"),
+        )
+
+
+def test_empty_rates_are_rejected() -> None:
+    with pytest.raises(ValueError, match="at least one MCLR rate"):
+        compute_interest(
+            tranches=[Tranche(paid_on=date(2021, 1, 1), amount=Decimal("1000000"))],
+            until=date(2022, 1, 1),
+            rates=[],
+            spread=SPREAD,
+        )
+
+
+# --- Amount validation ---
+
+
+def test_nan_amount_is_rejected() -> None:
+    with pytest.raises(ValueError, match="finite"):
+        compute_interest(
+            tranches=[Tranche(paid_on=date(2021, 1, 1), amount=Decimal("NaN"))],
+            until=date(2022, 1, 1),
+            rates=FLAT,
+            spread=SPREAD,
+        )
+
+
+def test_implausibly_large_amount_is_rejected() -> None:
+    with pytest.raises(ValueError, match="plausible maximum"):
+        compute_interest(
+            tranches=[Tranche(paid_on=date(2021, 1, 1), amount=Decimal("10000000000.01"))],
+            until=date(2022, 1, 1),
+            rates=FLAT,
+            spread=SPREAD,
+        )
+
+
+def test_sub_paisa_amount_is_rejected() -> None:
+    with pytest.raises(ValueError, match="whole paise"):
+        compute_interest(
+            tranches=[Tranche(paid_on=date(2021, 1, 1), amount=Decimal("1000.005"))],
+            until=date(2022, 1, 1),
+            rates=FLAT,
+            spread=SPREAD,
+        )
+
+
+def test_whole_paisa_amount_with_trailing_zero_is_accepted() -> None:
+    result = compute_interest(
+        tranches=[Tranche(paid_on=date(2021, 1, 1), amount=Decimal("1000.500"))],
+        until=date(2022, 1, 1),
+        rates=FLAT,
+        spread=SPREAD,
+    )
+    assert result.total_principal == Decimal("1000.500")
+
+
+def test_zero_amount_is_rejected() -> None:
+    with pytest.raises(ValueError, match="must be positive"):
+        compute_interest(
+            tranches=[Tranche(paid_on=date(2021, 1, 1), amount=Decimal("0"))],
+            until=date(2022, 1, 1),
+            rates=FLAT,
+            spread=SPREAD,
+        )
+
+
+# --- Principal counted, chronological ordering, and ambient precision ---
+
+
+def test_principal_counts_tranches_paid_after_cutoff() -> None:
+    result = compute_interest(
+        tranches=[
+            Tranche(paid_on=date(2021, 1, 1), amount=Decimal("500000")),
+            Tranche(paid_on=date(2023, 1, 1), amount=Decimal("300000")),
+        ],
+        until=date(2022, 1, 1),
+        rates=FLAT,
+        spread=SPREAD,
+    )
+    assert result.total_principal == Decimal("800000")
+    assert len(result.lines) == 1
+    assert result.lines[0].paid_on == date(2021, 1, 1)
+
+
+def test_rate_starting_after_first_payment_raises() -> None:
+    rates = [RateChange(effective_from=date(2021, 1, 1), mclr=Decimal("0.1000"))]
+    with pytest.raises(ValueError, match="no MCLR rate known"):
+        compute_interest(
+            tranches=[Tranche(paid_on=date(2020, 6, 1), amount=Decimal("500000"))],
+            until=date(2021, 6, 1),
+            rates=rates,
+            spread=SPREAD,
+        )
+
+
+def test_tranche_paid_on_a_rate_change_date() -> None:
+    result = compute_interest(
+        tranches=[Tranche(paid_on=date(2021, 7, 1), amount=Decimal("1000000"))],
+        until=date(2022, 1, 1),
+        rates=STEPPED,
+        spread=SPREAD,
+    )
+    assert len(result.lines) == 1
+    assert result.lines[0].start == date(2021, 7, 1)
+    assert result.lines[0].annual_rate == Decimal("0.1300")
+
+
+def test_lines_are_chronological_regardless_of_input_order() -> None:
+    result = compute_interest(
+        tranches=[
+            Tranche(paid_on=date(2021, 10, 1), amount=Decimal("300000")),
+            Tranche(paid_on=date(2021, 1, 1), amount=Decimal("500000")),
+        ],
+        until=date(2022, 1, 1),
+        rates=STEPPED,
+        spread=SPREAD,
+    )
+    paid_on_order = [line.paid_on for line in result.lines]
+    assert paid_on_order == sorted(paid_on_order)
+    assert result.lines[0].paid_on == date(2021, 1, 1)
+    assert result.lines[-1].paid_on == date(2021, 10, 1)
+
+
+def test_result_independent_of_ambient_decimal_precision() -> None:
+    def run() -> Decimal:
+        result = compute_interest(
+            tranches=[
+                Tranche(paid_on=date(2021, 1, 1), amount=Decimal("500000")),
+                Tranche(paid_on=date(2021, 10, 1), amount=Decimal("300000")),
+            ],
+            until=date(2022, 1, 1),
+            rates=STEPPED,
+            spread=SPREAD,
+        )
+        return result.total_interest
+
+    default_total = run()
+
+    import decimal
+
+    with decimal.localcontext() as ctx:
+        ctx.prec = 6
+        low_prec_total = run()
+
+    assert low_prec_total == default_total
