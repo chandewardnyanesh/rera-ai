@@ -49,8 +49,10 @@ pytest, Docker Compose, Postgres 16 + pgvector, Redis, ruff, mypy.
 | `packages/core/settings.py` | Pydantic settings from env |
 | `packages/core/corpus/models.py` | `CorpusNode` ORM model |
 | `packages/core/corpus/schema.py` | Pydantic schemas for corpus YAML |
-| `packages/core/corpus/loader.py` | YAML → flattened nodes |
-| `packages/core/corpus/resolver.py` | Citation resolution, fails closed |
+| `packages/core/corpus/loader.py` | YAML → one row per provision version |
+| `packages/core/corpus/validation.py` | Corpus invariants: no overlapping versions, parents exist |
+| `packages/core/corpus/store.py` | Replace the stored corpus in one transaction |
+| `packages/core/corpus/resolver.py` | Version-aware citation resolution, fails closed |
 | `packages/core/relief/models.py` | `MclrRate` ORM model |
 | `packages/core/relief/rate_periods.py` | Split a span into rate periods |
 | `packages/core/relief/interest.py` | Per-tranche interest computation |
@@ -586,26 +588,41 @@ git commit -m "feat: add Alembic and corpus_nodes table"
 
 ---
 
-### Task 5: Corpus YAML format and loader
+### Task 5: Corpus YAML format, loader, validation, and store
+
+> **Revised after Task 4 review.** `corpus_nodes` rows are *versions* of a provision,
+> keyed on `(id, effective_from)`. The loader must therefore emit one row per
+> version, validate that versions of one provision never overlap, and support
+> amendments. The DB's deferred `ex_corpus_nodes_no_overlapping_versions`
+> constraint is the backstop; the loader rejects bad corpus data *before* it
+> reaches the database, with a readable error.
 
 The corpus is hand-curated YAML, one file per instrument, version-controlled and
-reviewable. The loader flattens the hierarchy into nodes with stable IDs.
+reviewable. A node carries either a single `text` (in force for the file's
+window) or an explicit `versions` list (for amended provisions).
 
 **Files:**
 - Create: `corpus-data/rera_act_2016.yaml`
-- Create: `packages/core/corpus/schema.py`, `packages/core/corpus/loader.py`
-- Test: `tests/core/corpus/test_loader.py`
+- Create: `packages/core/corpus/schema.py` — YAML shape (Pydantic)
+- Create: `packages/core/corpus/loader.py` — YAML → `CorpusNode` rows
+- Create: `packages/core/corpus/validation.py` — corpus invariants
+- Create: `packages/core/corpus/store.py` — replace the stored corpus
+- Test: `tests/core/corpus/test_loader.py`, `tests/core/corpus/test_validation.py`, `tests/core/corpus/test_store.py`
 
 - [ ] **Step 1: Create the corpus source file**
 
-Create `corpus-data/rera_act_2016.yaml`. Text below is abridged for the fixture —
-**replace with the full verbatim statutory text before launch**:
+Create `corpus-data/rera_act_2016.yaml`. Text is abridged for the fixture —
+**replace with verbatim statutory text, and have the retained advocate confirm
+commencement dates, before launch**:
 
 ```yaml
+# RERA Act, 2016 — sections commenced on different dates. Sections 3-19
+# (registration, promoter obligations, allottee rights) are understood to have
+# commenced on 2017-05-01. VERIFY commencement dates with counsel before launch.
 instrument: act
 id_prefix: RERA_ACT_2016
 citation_suffix: "RERA Act, 2016"
-effective_from: 2016-05-01
+effective_from: 2017-05-01
 nodes:
   - id: s18
     label: "Section 18"
@@ -633,7 +650,7 @@ nodes:
               rate as may be prescribed.
 ```
 
-- [ ] **Step 2: Write the failing test**
+- [ ] **Step 2: Write the failing loader tests**
 
 Create `tests/core/corpus/test_loader.py`:
 
@@ -641,17 +658,27 @@ Create `tests/core/corpus/test_loader.py`:
 from datetime import date
 from pathlib import Path
 
-from packages.core.corpus.loader import load_corpus_file
+import pytest
+from pydantic import ValidationError
+
+from packages.core.corpus.loader import load_corpus_file, text_hash
 
 FIXTURE = Path("corpus-data/rera_act_2016.yaml")
 
 
+def _write(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "instrument.yaml"
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
 def test_loader_produces_stable_hierarchical_ids() -> None:
-    nodes = load_corpus_file(FIXTURE)
-    ids = {n.id for n in nodes}
-    assert "RERA_ACT_2016/s18" in ids
-    assert "RERA_ACT_2016/s18/1" in ids
-    assert "RERA_ACT_2016/s18/1/proviso" in ids
+    ids = {n.id for n in load_corpus_file(FIXTURE)}
+    assert ids == {
+        "RERA_ACT_2016/s18",
+        "RERA_ACT_2016/s18/1",
+        "RERA_ACT_2016/s18/1/proviso",
+    }
 
 
 def test_loader_sets_parent_links() -> None:
@@ -666,38 +693,216 @@ def test_loader_builds_citation_labels() -> None:
     assert nodes["RERA_ACT_2016/s18/1"].citation_label == "Section 18(1), RERA Act, 2016"
 
 
-def test_loader_inherits_effective_from() -> None:
+def test_single_text_node_takes_the_file_window() -> None:
     nodes = {n.id: n for n in load_corpus_file(FIXTURE)}
-    assert nodes["RERA_ACT_2016/s18/1"].effective_from == date(2016, 5, 1)
+    assert nodes["RERA_ACT_2016/s18/1"].effective_from == date(2017, 5, 1)
+    assert nodes["RERA_ACT_2016/s18/1"].effective_to is None
 
 
-def test_loader_hashes_text_deterministically() -> None:
-    first = {n.id: n.text_hash for n in load_corpus_file(FIXTURE)}
-    second = {n.id: n.text_hash for n in load_corpus_file(FIXTURE)}
-    assert first == second
-    assert all(len(h) == 64 for h in first.values())
+def test_text_hash_is_sha256_of_stored_text() -> None:
+    for node in load_corpus_file(FIXTURE):
+        assert node.text_hash == text_hash(node.text)
+        assert len(node.text_hash) == 64
+
+
+def test_versioned_node_emits_one_row_per_version(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: rules
+id_prefix: MH_RULES_2017
+citation_suffix: "Maharashtra RERA Rules, 2017"
+effective_from: 2017-05-01
+nodes:
+  - id: r18
+    label: "Rule 18"
+    versions:
+      - effective_from: 2017-05-01
+        effective_to: 2019-06-01
+        text: "Original wording."
+      - effective_from: 2019-06-01
+        text: "Amended wording."
+""",
+    )
+    rows = sorted(load_corpus_file(path), key=lambda n: n.effective_from)
+    assert [(r.id, r.effective_from, r.effective_to, r.text) for r in rows] == [
+        ("MH_RULES_2017/r18", date(2017, 5, 1), date(2019, 6, 1), "Original wording."),
+        ("MH_RULES_2017/r18", date(2019, 6, 1), None, "Amended wording."),
+    ]
+
+
+def test_node_with_both_text_and_versions_is_rejected(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "X Act"
+effective_from: 2017-05-01
+nodes:
+  - id: s1
+    label: "Section 1"
+    text: "Wording."
+    versions:
+      - effective_from: 2017-05-01
+        text: "Other wording."
+""",
+    )
+    with pytest.raises(ValidationError, match="exactly one of 'text' or 'versions'"):
+        load_corpus_file(path)
+
+
+def test_unknown_instrument_is_rejected(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: blogpost
+id_prefix: X
+citation_suffix: "X"
+effective_from: 2017-05-01
+nodes:
+  - id: s1
+    label: "Section 1"
+    text: "Wording."
+""",
+    )
+    with pytest.raises(ValidationError, match="unknown instrument"):
+        load_corpus_file(path)
+
+
+def test_node_id_containing_a_slash_is_rejected(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "X Act"
+effective_from: 2017-05-01
+nodes:
+  - id: "s1/2"
+    label: "Section 1"
+    text: "Wording."
+""",
+    )
+    with pytest.raises(ValidationError, match="must not contain '/'"):
+        load_corpus_file(path)
 ```
 
-- [ ] **Step 3: Run the test to verify it fails**
+- [ ] **Step 3: Write the failing validation tests**
 
-Run: `python -m pytest tests/core/corpus/test_loader.py -v`
-Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.corpus.loader'`
+Create `tests/core/corpus/test_validation.py`:
 
-- [ ] **Step 4: Write the schema**
+```python
+from datetime import date
+
+import pytest
+
+from packages.core.corpus.loader import text_hash
+from packages.core.corpus.models import CorpusNode
+from packages.core.corpus.validation import CorpusValidationError, validate_corpus
+
+
+def _node(
+    node_id: str,
+    frm: date,
+    to: date | None = None,
+    parent_id: str | None = None,
+) -> CorpusNode:
+    return CorpusNode(
+        id=node_id,
+        effective_from=frm,
+        effective_to=to,
+        instrument="rules",
+        citation_label=f"Label {node_id}",
+        text="t",
+        text_hash=text_hash("t"),
+        parent_id=parent_id,
+    )
+
+
+def test_adjacent_versions_are_valid() -> None:
+    validate_corpus(
+        [
+            _node("R/1", date(2017, 5, 1), date(2019, 6, 1)),
+            _node("R/1", date(2019, 6, 1)),
+        ]
+    )
+
+
+def test_overlapping_versions_are_rejected() -> None:
+    with pytest.raises(CorpusValidationError, match="R/1: version from 2017-05-01 overlaps"):
+        validate_corpus([_node("R/1", date(2017, 5, 1)), _node("R/1", date(2019, 6, 1))])
+
+
+def test_duplicate_version_start_is_rejected() -> None:
+    with pytest.raises(CorpusValidationError, match="duplicate version"):
+        validate_corpus([_node("R/1", date(2017, 5, 1)), _node("R/1", date(2017, 5, 1))])
+
+
+def test_inverted_window_is_rejected() -> None:
+    with pytest.raises(CorpusValidationError, match="empty or inverted window"):
+        validate_corpus([_node("R/1", date(2019, 1, 1), date(2017, 1, 1))])
+
+
+def test_unknown_parent_is_rejected() -> None:
+    with pytest.raises(CorpusValidationError, match="parent R/9 not in corpus"):
+        validate_corpus([_node("R/1/a", date(2017, 5, 1), parent_id="R/9")])
+
+
+def test_every_problem_is_reported_at_once() -> None:
+    with pytest.raises(CorpusValidationError) as exc:
+        validate_corpus(
+            [
+                _node("R/1", date(2019, 1, 1), date(2017, 1, 1)),
+                _node("R/2/a", date(2017, 5, 1), parent_id="R/9"),
+            ]
+        )
+    assert "R/1" in str(exc.value)
+    assert "R/2/a" in str(exc.value)
+```
+
+- [ ] **Step 4: Run both test files to verify they fail**
+
+Run: `.venv/bin/python -m pytest tests/core/corpus/test_loader.py tests/core/corpus/test_validation.py -v`
+Expected: FAIL — `ModuleNotFoundError` for `packages.core.corpus.loader` / `validation`
+
+- [ ] **Step 5: Write the schema**
 
 Create `packages/core/corpus/schema.py`:
 
 ```python
 from datetime import date
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator, model_validator
+
+from packages.core.corpus.models import INSTRUMENTS
+
+
+class RawVersion(BaseModel):
+    effective_from: date
+    effective_to: date | None = None
+    text: str
 
 
 class RawNode(BaseModel):
     id: str
     label: str
-    text: str
+    text: str | None = None
+    versions: list[RawVersion] = []
     children: list["RawNode"] = []
+
+    @field_validator("id")
+    @classmethod
+    def _id_is_one_path_segment(cls, value: str) -> str:
+        if not value or "/" in value:
+            raise ValueError(f"node id {value!r} must be non-empty and must not contain '/'")
+        return value
+
+    @model_validator(mode="after")
+    def _text_xor_versions(self) -> "RawNode":
+        if (self.text is None) == (not self.versions):
+            raise ValueError(f"node {self.id!r}: give exactly one of 'text' or 'versions'")
+        return self
 
 
 class CorpusFile(BaseModel):
@@ -707,9 +912,63 @@ class CorpusFile(BaseModel):
     effective_from: date
     effective_to: date | None = None
     nodes: list[RawNode]
+
+    @field_validator("instrument")
+    @classmethod
+    def _known_instrument(cls, value: str) -> str:
+        if value not in INSTRUMENTS:
+            raise ValueError(f"unknown instrument {value!r}; expected one of {INSTRUMENTS}")
+        return value
 ```
 
-- [ ] **Step 5: Write the loader**
+- [ ] **Step 6: Write the validation module**
+
+Create `packages/core/corpus/validation.py`:
+
+```python
+from collections import defaultdict
+from collections.abc import Sequence
+from itertools import pairwise
+
+from packages.core.corpus.models import CorpusNode
+
+
+class CorpusValidationError(ValueError):
+    """The corpus is internally inconsistent. Never load a partial corpus."""
+
+
+def validate_corpus(nodes: Sequence[CorpusNode]) -> None:
+    """Check every invariant and report all violations together."""
+    problems: list[str] = []
+    versions_by_id: dict[str, list[CorpusNode]] = defaultdict(list)
+    for node in nodes:
+        versions_by_id[node.id].append(node)
+        if node.effective_to is not None and node.effective_to <= node.effective_from:
+            problems.append(
+                f"{node.id}: empty or inverted window "
+                f"[{node.effective_from}, {node.effective_to})"
+            )
+
+    for node_id, versions in versions_by_id.items():
+        ordered = sorted(versions, key=lambda v: v.effective_from)
+        for earlier, later in pairwise(ordered):
+            if earlier.effective_from == later.effective_from:
+                problems.append(f"{node_id}: duplicate version from {later.effective_from}")
+            elif earlier.effective_to is None or earlier.effective_to > later.effective_from:
+                problems.append(
+                    f"{node_id}: version from {earlier.effective_from} overlaps "
+                    f"version from {later.effective_from}"
+                )
+
+    for node in nodes:
+        if node.parent_id is not None and node.parent_id not in versions_by_id:
+            problems.append(f"{node.id}: parent {node.parent_id} not in corpus")
+
+    if problems:
+        raise CorpusValidationError("; ".join(sorted(set(problems))))
+```
+
+- [ ] **Step 7: Write the loader**
 
 Create `packages/core/corpus/loader.py`:
 
@@ -720,11 +979,26 @@ from pathlib import Path
 import yaml
 
 from packages.core.corpus.models import CorpusNode
-from packages.core.corpus.schema import CorpusFile, RawNode
+from packages.core.corpus.schema import CorpusFile, RawNode, RawVersion
+from packages.core.corpus.validation import validate_corpus
 
 
-def _hash(text: str) -> str:
+def text_hash(text: str) -> str:
     return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+def _versions(raw: RawNode, spec: CorpusFile) -> list[RawVersion]:
+    if raw.versions:
+        return raw.versions
+    if raw.text is None:  # unreachable: RawNode enforces text xor versions
+        raise ValueError(f"node {raw.id!r} has neither text nor versions")
+    return [
+        RawVersion(
+            effective_from=spec.effective_from,
+            effective_to=spec.effective_to,
+            text=raw.text,
+        )
+    ]
 
 
 def _flatten(
@@ -735,18 +1009,19 @@ def _flatten(
     out: list[CorpusNode],
 ) -> None:
     node_id = f"{prefix}/{raw.id}"
-    out.append(
-        CorpusNode(
-            id=node_id,
-            instrument=spec.instrument,
-            citation_label=f"{raw.label}, {spec.citation_suffix}",
-            text=raw.text.strip(),
-            text_hash=_hash(raw.text),
-            effective_from=spec.effective_from,
-            effective_to=spec.effective_to,
-            parent_id=parent_id,
+    for version in _versions(raw, spec):
+        out.append(
+            CorpusNode(
+                id=node_id,
+                effective_from=version.effective_from,
+                effective_to=version.effective_to,
+                instrument=spec.instrument,
+                citation_label=f"{raw.label}, {spec.citation_suffix}",
+                text=version.text.strip(),
+                text_hash=text_hash(version.text),
+                parent_id=parent_id,
+            )
         )
-    )
     for child in raw.children:
         _flatten(child, node_id, node_id, spec, out)
 
@@ -756,6 +1031,7 @@ def load_corpus_file(path: Path) -> list[CorpusNode]:
     out: list[CorpusNode] = []
     for raw in spec.nodes:
         _flatten(raw, None, spec.id_prefix, spec, out)
+    validate_corpus(out)
     return out
 
 
@@ -763,32 +1039,130 @@ def load_corpus_dir(directory: Path) -> list[CorpusNode]:
     nodes: list[CorpusNode] = []
     for path in sorted(directory.glob("*.yaml")):
         nodes.extend(load_corpus_file(path))
-    seen: set[str] = set()
-    for node in nodes:
-        if node.id in seen:
-            raise ValueError(f"duplicate corpus node id: {node.id}")
-        seen.add(node.id)
+    validate_corpus(nodes)
     return nodes
 ```
 
-- [ ] **Step 6: Run the tests to verify they pass**
+- [ ] **Step 8: Run the loader and validation tests to verify they pass**
 
-Run: `python -m pytest tests/core/corpus/test_loader.py -v`
-Expected: 5 passed
+Run: `.venv/bin/python -m pytest tests/core/corpus/test_loader.py tests/core/corpus/test_validation.py -v`
+Expected: 15 passed
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 9: Write the failing store test**
+
+`replace_corpus` swaps the whole stored corpus inside the caller's transaction.
+The test rolls back so the shared database is never modified.
+
+Create `tests/core/corpus/test_store.py`:
+
+```python
+from datetime import date
+from pathlib import Path
+
+import pytest
+from sqlalchemy import func, select
+
+from packages.core.corpus.loader import load_corpus_file, text_hash
+from packages.core.corpus.models import CorpusNode
+from packages.core.corpus.store import replace_corpus
+from packages.core.corpus.validation import CorpusValidationError
+from packages.core.db import SessionFactory
+
+FIXTURE = Path("corpus-data/rera_act_2016.yaml")
+
+
+def test_replace_corpus_stores_every_version() -> None:
+    session = SessionFactory()
+    try:
+        written = replace_corpus(session, load_corpus_file(FIXTURE))
+        stored = session.scalar(select(func.count()).select_from(CorpusNode))
+        assert written == 3
+        assert stored == 3
+    finally:
+        session.rollback()
+        session.close()
+
+
+def test_replace_corpus_refuses_invalid_corpus_before_touching_the_db() -> None:
+    bad = [
+        CorpusNode(
+            id="R/1",
+            effective_from=date(2017, 5, 1),
+            effective_to=None,
+            instrument="rules",
+            citation_label="R1",
+            text="t",
+            text_hash=text_hash("t"),
+            parent_id="R/9",
+        )
+    ]
+    session = SessionFactory()
+    try:
+        with pytest.raises(CorpusValidationError):
+            replace_corpus(session, bad)
+        assert not session.new
+    finally:
+        session.rollback()
+        session.close()
+```
+
+- [ ] **Step 10: Run it to verify it fails**
+
+Run: `.venv/bin/python -m pytest tests/core/corpus/test_store.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.corpus.store'`
+
+- [ ] **Step 11: Write the store**
+
+Create `packages/core/corpus/store.py`:
+
+```python
+from collections.abc import Iterable
+
+from sqlalchemy import delete
+from sqlalchemy.orm import Session
+
+from packages.core.corpus.models import CorpusNode
+from packages.core.corpus.validation import validate_corpus
+
+
+def replace_corpus(session: Session, nodes: Iterable[CorpusNode]) -> int:
+    """Replace the stored corpus with `nodes` in the caller's transaction.
+
+    Validates first, so an inconsistent corpus never reaches the database.
+    The caller owns the transaction: commit to publish, roll back to discard.
+    """
+    rows = list(nodes)
+    validate_corpus(rows)
+    session.execute(delete(CorpusNode))
+    session.add_all(rows)
+    session.flush()
+    return len(rows)
+```
+
+- [ ] **Step 12: Run the full suite, lint, and type-check**
+
+Run: `.venv/bin/python -m pytest -q && .venv/bin/ruff format . && .venv/bin/ruff check . && .venv/bin/mypy packages apps`
+Expected: all pass; `corpus_nodes` still has 0 rows afterwards
+
+- [ ] **Step 13: Commit**
 
 ```bash
-git add corpus-data packages/core/corpus/schema.py packages/core/corpus/loader.py tests/core/corpus/test_loader.py
-git commit -m "feat: add corpus YAML schema and hierarchical loader"
+git add corpus-data packages/core/corpus tests/core/corpus
+git commit -m "feat: add versioned corpus loader, validation, and store"
 ```
 
 ---
 
 ### Task 6: Citation resolver that fails closed
 
-This is the safety gate. Drafting emits node IDs; this renders labels. An
-unresolvable or not-in-force ID must raise, never degrade.
+> **Revised after Task 4 review.** A provision may have several versions. The
+> resolver returns the version whose `[effective_from, effective_to)` window
+> contains the citation date, and raises if none does. The public call stays
+> `resolve(id, as_of=...)`.
+
+This is the safety gate. Drafting emits node IDs; this renders labels and
+returns the text in force. An unknown ID, or a date that no version covers, must
+raise — never degrade to "closest version".
 
 **Files:**
 - Create: `packages/core/corpus/resolver.py`
@@ -810,30 +1184,35 @@ from packages.core.corpus.resolver import (
 )
 
 
-def _node(node_id: str, frm: date, to: date | None = None) -> CorpusNode:
+def _node(node_id: str, frm: date, to: date | None = None, label: str | None = None) -> CorpusNode:
     return CorpusNode(
         id=node_id,
-        instrument="act",
-        citation_label=f"Label for {node_id}",
-        text="text",
-        text_hash="h",
         effective_from=frm,
         effective_to=to,
+        instrument="act",
+        citation_label=label or f"Label for {node_id}",
+        text=f"Text of {label or node_id}",
+        text_hash="0" * 64,
         parent_id=None,
     )
 
 
 RESOLVER = InMemoryCitationResolver(
     [
-        _node("RERA_ACT_2016/s18", date(2016, 5, 1)),
+        _node("RERA_ACT_2016/s18", date(2017, 5, 1)),
         _node("OLD_RULE/r5", date(2016, 5, 1), date(2019, 1, 1)),
+        _node("MH_RULES/r18", date(2017, 5, 1), date(2019, 6, 1), "Rule 18 (original)"),
+        _node("MH_RULES/r18", date(2019, 6, 1), None, "Rule 18 (as amended)"),
+        _node("GAP_RULE/r1", date(2017, 1, 1), date(2018, 1, 1)),
+        _node("GAP_RULE/r1", date(2019, 1, 1)),
     ]
 )
 
 
 def test_resolves_in_force_citation() -> None:
-    label = RESOLVER.resolve("RERA_ACT_2016/s18", as_of=date(2024, 1, 1))
-    assert label == "Label for RERA_ACT_2016/s18"
+    assert RESOLVER.resolve("RERA_ACT_2016/s18", as_of=date(2024, 1, 1)) == (
+        "Label for RERA_ACT_2016/s18"
+    )
 
 
 def test_unknown_id_raises() -> None:
@@ -843,7 +1222,7 @@ def test_unknown_id_raises() -> None:
 
 def test_not_yet_in_force_raises() -> None:
     with pytest.raises(CitationResolutionError, match="not in force"):
-        RESOLVER.resolve("RERA_ACT_2016/s18", as_of=date(2015, 1, 1))
+        RESOLVER.resolve("RERA_ACT_2016/s18", as_of=date(2016, 10, 1))
 
 
 def test_repealed_provision_raises() -> None:
@@ -851,18 +1230,42 @@ def test_repealed_provision_raises() -> None:
         RESOLVER.resolve("OLD_RULE/r5", as_of=date(2020, 1, 1))
 
 
+def test_window_end_is_exclusive() -> None:
+    with pytest.raises(CitationResolutionError, match="not in force"):
+        RESOLVER.resolve("OLD_RULE/r5", as_of=date(2019, 1, 1))
+
+
+def test_amended_provision_resolves_to_the_version_in_force() -> None:
+    assert RESOLVER.resolve("MH_RULES/r18", as_of=date(2018, 1, 1)) == "Rule 18 (original)"
+    assert RESOLVER.resolve("MH_RULES/r18", as_of=date(2019, 6, 1)) == "Rule 18 (as amended)"
+    assert RESOLVER.resolve("MH_RULES/r18", as_of=date(2025, 1, 1)) == "Rule 18 (as amended)"
+
+
+def test_version_in_force_returns_that_versions_text() -> None:
+    node = RESOLVER.version_in_force("MH_RULES/r18", as_of=date(2018, 1, 1))
+    assert node.text == "Text of Rule 18 (original)"
+
+
+def test_date_in_a_gap_between_versions_raises() -> None:
+    with pytest.raises(CitationResolutionError, match="not in force on 2018-06-01"):
+        RESOLVER.resolve("GAP_RULE/r1", as_of=date(2018, 6, 1))
+
+
 def test_resolve_all_reports_every_failure() -> None:
     with pytest.raises(CitationResolutionError) as exc:
-        RESOLVER.resolve_all(
-            ["RERA_ACT_2016/s18", "BAD/1", "BAD/2"], as_of=date(2024, 1, 1)
-        )
+        RESOLVER.resolve_all(["RERA_ACT_2016/s18", "BAD/1", "BAD/2"], as_of=date(2024, 1, 1))
     assert "BAD/1" in str(exc.value)
     assert "BAD/2" in str(exc.value)
+
+
+def test_resolve_all_returns_labels_in_order() -> None:
+    labels = RESOLVER.resolve_all(["MH_RULES/r18", "RERA_ACT_2016/s18"], as_of=date(2020, 1, 1))
+    assert labels == ["Rule 18 (as amended)", "Label for RERA_ACT_2016/s18"]
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `python -m pytest tests/core/corpus/test_resolver.py -v`
+Run: `.venv/bin/python -m pytest tests/core/corpus/test_resolver.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.corpus.resolver'`
 
 - [ ] **Step 3: Write the implementation**
@@ -870,6 +1273,7 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.corpus.r
 Create `packages/core/corpus/resolver.py`:
 
 ```python
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from datetime import date
 
@@ -877,28 +1281,40 @@ from packages.core.corpus.models import CorpusNode
 
 
 class CitationResolutionError(Exception):
-    """Raised when a citation cannot be resolved. Never caught in drafting."""
+    """A citation cannot be resolved. Drafting must never catch this and continue."""
+
+
+def _window(node: CorpusNode) -> str:
+    end = node.effective_to.isoformat() if node.effective_to else "open"
+    return f"[{node.effective_from.isoformat()}, {end})"
 
 
 class InMemoryCitationResolver:
     def __init__(self, nodes: Iterable[CorpusNode]) -> None:
-        self._nodes = {node.id: node for node in nodes}
+        grouped: dict[str, list[CorpusNode]] = defaultdict(list)
+        for node in nodes:
+            grouped[node.id].append(node)
+        self._versions = {
+            node_id: sorted(versions, key=lambda v: v.effective_from)
+            for node_id, versions in grouped.items()
+        }
+
+    def version_in_force(self, node_id: str, *, as_of: date) -> CorpusNode:
+        versions = self._versions.get(node_id)
+        if not versions:
+            raise CitationResolutionError(f"unknown corpus node: {node_id}")
+        for version in versions:
+            starts = version.effective_from <= as_of
+            not_ended = version.effective_to is None or as_of < version.effective_to
+            if starts and not_ended:
+                return version
+        windows = ", ".join(_window(v) for v in versions)
+        raise CitationResolutionError(
+            f"{node_id} not in force on {as_of.isoformat()} (versions: {windows})"
+        )
 
     def resolve(self, node_id: str, *, as_of: date) -> str:
-        node = self._nodes.get(node_id)
-        if node is None:
-            raise CitationResolutionError(f"unknown corpus node: {node_id}")
-        if as_of < node.effective_from:
-            raise CitationResolutionError(
-                f"{node_id} not in force on {as_of.isoformat()} "
-                f"(effective from {node.effective_from.isoformat()})"
-            )
-        if node.effective_to is not None and as_of >= node.effective_to:
-            raise CitationResolutionError(
-                f"{node_id} not in force on {as_of.isoformat()} "
-                f"(ceased {node.effective_to.isoformat()})"
-            )
-        return node.citation_label
+        return self.version_in_force(node_id, as_of=as_of).citation_label
 
     def resolve_all(self, node_ids: Sequence[str], *, as_of: date) -> list[str]:
         labels: list[str] = []
@@ -915,22 +1331,30 @@ class InMemoryCitationResolver:
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `python -m pytest tests/core/corpus/test_resolver.py -v`
-Expected: 5 passed
+Run: `.venv/bin/python -m pytest tests/core/corpus/test_resolver.py -v`
+Expected: 10 passed
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 5: Lint, type-check, and commit**
 
 ```bash
+.venv/bin/ruff format . && .venv/bin/ruff check . && .venv/bin/mypy packages apps
 git add packages/core/corpus/resolver.py tests/core/corpus/test_resolver.py
-git commit -m "feat: add citation resolver that fails closed on unresolvable IDs"
+git commit -m "feat: add version-aware citation resolver that fails closed"
 ```
 
 ---
 
 ### Task 7: MCLR rate table
 
+> **Revised after Task 4 review.** Register the model in
+> `packages/core/models.py` (Alembic's env.py imports only that registry, and CI's
+> `alembic check` fails if a model is missing). Use `--rev-id 0002`. Rates are
+> stored as fractions (`0.1000` = 10%); a CHECK rejects values ≥ 1 so a
+> percentage entered as `10.00` can never silently multiply interest a hundredfold.
+
 **Files:**
 - Create: `packages/core/relief/__init__.py`, `packages/core/relief/models.py`
+- Modify: `packages/core/models.py`
 - Create: `alembic/versions/0002_mclr_rates.py` (autogenerated)
 - Test: `tests/core/relief/test_models.py`
 
@@ -942,30 +1366,55 @@ Create `tests/core/relief/test_models.py`:
 from datetime import date
 from decimal import Decimal
 
+import pytest
+from sqlalchemy import delete
+from sqlalchemy.exc import IntegrityError
+
 from packages.core.db import session_scope
 from packages.core.relief.models import MclrRate
 
+TEST_DATE = date(1999, 1, 1)
+
+
+def _cleanup() -> None:
+    with session_scope() as session:
+        session.execute(delete(MclrRate).where(MclrRate.effective_from == TEST_DATE))
+
 
 def test_mclr_rate_roundtrip() -> None:
-    with session_scope() as session:
-        session.merge(
-            MclrRate(
-                effective_from=date(2021, 1, 1),
-                annual_rate=Decimal("0.1000"),
-                source="SBI highest MCLR",
+    try:
+        with session_scope() as session:
+            session.add(
+                MclrRate(
+                    effective_from=TEST_DATE,
+                    annual_rate=Decimal("0.1000"),
+                    source="SBI highest MCLR",
+                )
             )
-        )
+        with session_scope() as session:
+            row = session.get(MclrRate, TEST_DATE)
+            assert row is not None
+            assert row.annual_rate == Decimal("0.1000")
+    finally:
+        _cleanup()
 
-    with session_scope() as session:
-        row = session.get(MclrRate, date(2021, 1, 1))
-        assert row is not None
-        assert row.annual_rate == Decimal("0.1000")
-        session.delete(row)
+
+def test_rate_entered_as_a_percentage_is_rejected() -> None:
+    try:
+        with (
+            pytest.raises(IntegrityError, match="rate_is_fraction"),
+            session_scope() as session,
+        ):
+            session.add(
+                MclrRate(effective_from=TEST_DATE, annual_rate=Decimal("10.00"), source="typo")
+            )
+    finally:
+        _cleanup()
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `python -m pytest tests/core/relief/test_models.py -v`
+Run: `.venv/bin/python -m pytest tests/core/relief/test_models.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.relief'`
 
 - [ ] **Step 3: Write the model**
@@ -976,16 +1425,22 @@ Create `packages/core/relief/models.py`:
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import Date, Numeric, String
+from sqlalchemy import CheckConstraint, Date, Numeric, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from packages.core.db import Base
 
 
 class MclrRate(Base):
-    """SBI highest MCLR, effective from a date until the next row supersedes it."""
+    """SBI highest MCLR, in force from `effective_from` until the next row.
+
+    `annual_rate` is a fraction: 0.1000 means 10% per annum.
+    """
 
     __tablename__ = "mclr_rates"
+    __table_args__ = (
+        CheckConstraint("annual_rate > 0 AND annual_rate < 1", name="rate_is_fraction"),
+    )
 
     effective_from: Mapped[date] = mapped_column(Date, primary_key=True)
     annual_rate: Mapped[Decimal] = mapped_column(Numeric(6, 4))
@@ -994,22 +1449,34 @@ class MclrRate(Base):
 
 Create empty `packages/core/relief/__init__.py` and `tests/core/relief/__init__.py`.
 
-- [ ] **Step 4: Generate and apply the migration**
+- [ ] **Step 4: Register the model**
 
-Run: `alembic revision --autogenerate -m "mclr_rates"`
-Then: `alembic upgrade head`
-Expected: `mclr_rates` table created
+Add to `packages/core/models.py`:
 
-- [ ] **Step 5: Run the test to verify it passes**
+```python
+from packages.core.relief import models as relief_models  # noqa: F401
+```
 
-Run: `python -m pytest tests/core/relief/test_models.py -v`
-Expected: PASS
+- [ ] **Step 5: Generate and apply the migration**
 
-- [ ] **Step 6: Commit**
+Run: `.venv/bin/alembic revision --autogenerate --rev-id 0002 -m "mclr_rates"`
+Inspect it: it must create only `mclr_rates` (PK `pk_mclr_rates`, CHECK
+`ck_mclr_rates_rate_is_fraction`) and must not touch `corpus_nodes`.
+Then: `.venv/bin/ruff check --fix . && .venv/bin/ruff format .`
+Then: `.venv/bin/alembic upgrade head && .venv/bin/alembic check`
+Expected: `No new upgrade operations detected.`
+
+- [ ] **Step 6: Run the tests to verify they pass**
+
+Run: `.venv/bin/python -m pytest tests/core/relief/test_models.py -v`
+Expected: 2 passed
+
+- [ ] **Step 7: Commit**
 
 ```bash
-git add packages/core/relief alembic/versions tests/core/relief
-git commit -m "feat: add MCLR rate table"
+.venv/bin/mypy packages apps
+git add packages/core/relief packages/core/models.py alembic/versions tests/core/relief
+git commit -m "feat: add MCLR rate table with fraction guard"
 ```
 
 ---
@@ -1030,6 +1497,7 @@ Create `tests/core/relief/test_rate_periods.py`:
 ```python
 from datetime import date
 from decimal import Decimal
+from itertools import pairwise
 
 import pytest
 
@@ -1071,7 +1539,7 @@ def test_periods_are_contiguous_and_cover_the_span() -> None:
     )
     assert periods[0].start == date(2021, 1, 1)
     assert periods[-1].end == date(2022, 1, 1)
-    for earlier, later in zip(periods, periods[1:], strict=True):
+    for earlier, later in pairwise(periods):
         assert earlier.end == later.start
 
 
@@ -1103,6 +1571,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from itertools import pairwise
 
 
 @dataclass(frozen=True)
@@ -1151,7 +1620,7 @@ def split_into_rate_periods(
     boundaries.append(end)
 
     periods: list[RatePeriod] = []
-    for period_start, period_end in zip(boundaries, boundaries[1:], strict=True):
+    for period_start, period_end in pairwise(boundaries):
         applicable = max(
             (r for r in ordered if r.effective_from <= period_start),
             key=lambda r: r.effective_from,
