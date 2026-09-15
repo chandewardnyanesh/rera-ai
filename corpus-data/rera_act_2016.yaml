@@ -1,0 +1,32 @@
+# RERA Act, 2016 — sections commenced on different dates. Sections 3-19
+# (registration, promoter obligations, allottee rights) are understood to have
+# commenced on 2017-05-01. VERIFY commencement dates with counsel before launch.
+instrument: act
+id_prefix: RERA_ACT_2016
+citation_suffix: "RERA Act, 2016"
+effective_from: 2017-05-01
+nodes:
+  - id: s18
+    label: "Section 18"
+    text: "Return of amount and compensation."
+    children:
+      - id: "1"
+        label: "Section 18(1)"
+        text: >-
+          If the promoter fails to complete or is unable to give possession of an
+          apartment, plot or building in accordance with the terms of the
+          agreement for sale or, as the case may be, duly completed by the date
+          specified therein, he shall be liable on demand to the allottees, in
+          case the allottee wishes to withdraw from the project, without
+          prejudice to any other remedy available, to return the amount received
+          by him in respect of that apartment, plot, building, with interest at
+          such rate as may be prescribed in this behalf including compensation
+          in the manner as provided under this Act.
+        children:
+          - id: proviso
+            label: "Proviso to Section 18(1)"
+            text: >-
+              Provided that where an allottee does not intend to withdraw from
+              the project, he shall be paid, by the promoter, interest for every
+              month of delay, till the handing over of the possession, at such
+              rate as may be prescribed.
