@@ -1,10 +1,11 @@
+import unicodedata
 from datetime import date
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
 
-from packages.core.corpus.loader import load_corpus_file, text_hash
+from packages.core.corpus.loader import load_corpus_dir, load_corpus_file, text_hash
+from packages.core.corpus.validation import CorpusValidationError
 
 FIXTURE = Path("corpus-data/rera_act_2016.yaml")
 
@@ -91,7 +92,7 @@ nodes:
         text: "Other wording."
 """,
     )
-    with pytest.raises(ValidationError, match="exactly one of 'text' or 'versions'"):
+    with pytest.raises(CorpusValidationError, match="exactly one of 'text' or 'versions'"):
         load_corpus_file(path)
 
 
@@ -109,7 +110,7 @@ nodes:
     text: "Wording."
 """,
     )
-    with pytest.raises(ValidationError, match="unknown instrument"):
+    with pytest.raises(CorpusValidationError, match="unknown instrument"):
         load_corpus_file(path)
 
 
@@ -127,5 +128,238 @@ nodes:
     text: "Wording."
 """,
     )
-    with pytest.raises(ValidationError, match="must not contain '/'"):
+    with pytest.raises(CorpusValidationError, match="must not contain '/'"):
         load_corpus_file(path)
+
+
+def test_misspelled_key_is_rejected(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "X Act"
+effective_from: 2017-05-01
+nodes:
+  - id: s1
+    label: "Section 1"
+    versions:
+      - effective_from: 2017-05-01
+        efective_to: 2019-01-01
+        text: "Wording."
+""",
+    )
+    with pytest.raises(CorpusValidationError, match="efective_to"):
+        load_corpus_file(path)
+
+
+def test_duplicate_yaml_key_is_rejected(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "X Act"
+effective_from: 2017-05-01
+nodes:
+  - id: s1
+    label: "Section 1"
+    versions:
+      - effective_from: 2017-05-01
+        effective_to: 2018-01-01
+        effective_to: 2019-01-01
+        text: "Wording."
+""",
+    )
+    with pytest.raises(CorpusValidationError, match="duplicate key"):
+        load_corpus_file(path)
+
+
+def test_duplicate_sibling_ids_are_rejected(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "X Act"
+effective_from: 2017-05-01
+nodes:
+  - id: s1
+    label: "Section 1"
+    versions:
+      - effective_from: 2017-05-01
+        effective_to: 2018-01-01
+        text: "First."
+  - id: s1
+    label: "Section 1 Again"
+    versions:
+      - effective_from: 2018-01-01
+        text: "Second."
+""",
+    )
+    with pytest.raises(CorpusValidationError, match="duplicate sibling id"):
+        load_corpus_file(path)
+
+
+def test_blank_text_is_rejected(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "X Act"
+effective_from: 2017-05-01
+nodes:
+  - id: s1
+    label: "Section 1"
+    text: "   "
+""",
+    )
+    with pytest.raises(CorpusValidationError, match="must not be blank"):
+        load_corpus_file(path)
+
+
+def test_version_outside_file_window_is_rejected(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "X Act"
+effective_from: 2017-05-01
+nodes:
+  - id: s1
+    label: "Section 1"
+    versions:
+      - effective_from: 1990-01-01
+        text: "Old wording."
+""",
+    )
+    with pytest.raises(CorpusValidationError, match="outside file window"):
+        load_corpus_file(path)
+
+
+def test_error_message_names_the_file(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: blogpost
+id_prefix: X
+citation_suffix: "X"
+effective_from: 2017-05-01
+nodes:
+  - id: s1
+    label: "Section 1"
+    text: "Wording."
+""",
+    )
+    with pytest.raises(CorpusValidationError) as exc:
+        load_corpus_file(path)
+    assert str(path) in str(exc.value)
+
+
+def test_nfc_and_nfd_text_hash_identically() -> None:
+    nfc = unicodedata.normalize("NFC", "Café ₹5 ऩ")
+    nfd = unicodedata.normalize("NFD", "Café ₹5 ऩ")
+    assert text_hash(nfc) == text_hash(nfd)
+
+
+def test_folded_text_is_stripped_and_hash_matches() -> None:
+    nodes = {n.id: n for n in load_corpus_file(FIXTURE)}
+    node = nodes["RERA_ACT_2016/s18/1"]
+    assert node.text == node.text.strip()
+    assert node.text_hash == text_hash(node.text)
+
+
+def test_version_label_overrides_node_label(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: rules
+id_prefix: MH_RULES_2017
+citation_suffix: "Maharashtra RERA Rules, 2017"
+effective_from: 2017-05-01
+nodes:
+  - id: r18
+    label: "Rule 18"
+    versions:
+      - effective_from: 2017-05-01
+        effective_to: 2019-06-01
+        text: "Original wording."
+      - effective_from: 2019-06-01
+        label: "Rule 18A"
+        text: "Renumbered wording."
+""",
+    )
+    rows = sorted(load_corpus_file(path), key=lambda n: n.effective_from)
+    assert rows[0].citation_label == "Rule 18, Maharashtra RERA Rules, 2017"
+    assert rows[1].citation_label == "Rule 18A, Maharashtra RERA Rules, 2017"
+
+
+def test_load_corpus_dir_combines_files(tmp_path: Path) -> None:
+    (tmp_path / "a.yaml").write_text(
+        """
+instrument: act
+id_prefix: A
+citation_suffix: "A Act"
+effective_from: 2017-05-01
+nodes:
+  - id: s1
+    label: "Section 1"
+    text: "Wording A."
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "b.yml").write_text(
+        """
+instrument: rules
+id_prefix: B
+citation_suffix: "B Rules"
+effective_from: 2017-05-01
+nodes:
+  - id: s1
+    label: "Section 1"
+    text: "Wording B."
+""",
+        encoding="utf-8",
+    )
+    ids = {n.id for n in load_corpus_dir(tmp_path)}
+    assert ids == {"A/s1", "B/s1"}
+
+
+def test_load_corpus_dir_rejects_repeated_prefix(tmp_path: Path) -> None:
+    (tmp_path / "a.yaml").write_text(
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "A Act"
+effective_from: 2017-05-01
+nodes:
+  - id: s1
+    label: "Section 1"
+    text: "Wording A."
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "b.yaml").write_text(
+        """
+instrument: rules
+id_prefix: X
+citation_suffix: "B Rules"
+effective_from: 2017-05-01
+nodes:
+  - id: s2
+    label: "Section 2"
+    text: "Wording B."
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(CorpusValidationError, match="id prefix") as exc:
+        load_corpus_dir(tmp_path)
+    assert "a.yaml" in str(exc.value)
+    assert "b.yaml" in str(exc.value)
+
+
+def test_load_corpus_dir_rejects_empty_directory(tmp_path: Path) -> None:
+    with pytest.raises(CorpusValidationError, match="no corpus files"):
+        load_corpus_dir(tmp_path)

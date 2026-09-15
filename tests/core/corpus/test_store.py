@@ -2,7 +2,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from packages.core.corpus.loader import load_corpus_file, text_hash
 from packages.core.corpus.models import CorpusNode
@@ -20,6 +20,18 @@ def test_replace_corpus_stores_every_version() -> None:
         stored = session.scalar(select(func.count()).select_from(CorpusNode))
         assert written == 3
         assert stored == 3
+        session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+    finally:
+        session.rollback()
+        session.close()
+
+
+def test_replace_corpus_refuses_empty_corpus() -> None:
+    session = SessionFactory()
+    try:
+        with pytest.raises(CorpusValidationError, match="empty corpus"):
+            replace_corpus(session, [])
+        assert not session.new
     finally:
         session.rollback()
         session.close()

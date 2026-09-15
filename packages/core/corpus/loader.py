@@ -1,15 +1,49 @@
 import hashlib
+import unicodedata
 from pathlib import Path
+from typing import Any
 
 import yaml
+from pydantic import ValidationError as PydanticValidationError
 
 from packages.core.corpus.models import CorpusNode
 from packages.core.corpus.schema import CorpusFile, RawNode, RawVersion
-from packages.core.corpus.validation import validate_corpus
+from packages.core.corpus.validation import CorpusValidationError, validate_corpus
+
+
+def _construct_mapping_no_duplicates(
+    loader: yaml.SafeLoader, node: yaml.Node, deep: bool = False
+) -> dict[Any, Any]:
+    assert isinstance(node, yaml.MappingNode)
+    seen: set[Any] = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in seen:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"duplicate key: {key!r}",
+                key_node.start_mark,
+            )
+        seen.add(key)
+    return loader.construct_mapping(node, deep=deep)
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """SafeLoader that rejects duplicate mapping keys instead of silently overwriting."""
+
+
+_StrictLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping_no_duplicates
+)
+
+
+def normalize_text(text: str) -> str:
+    return unicodedata.normalize("NFC", text).strip()
 
 
 def text_hash(text: str) -> str:
-    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+    return hashlib.sha256(normalize_text(text).encode("utf-8")).hexdigest()
 
 
 def _versions(raw: RawNode, spec: CorpusFile) -> list[RawVersion]:
@@ -35,15 +69,17 @@ def _flatten(
 ) -> None:
     node_id = f"{prefix}/{raw.id}"
     for version in _versions(raw, spec):
+        label = version.label if version.label is not None else raw.label
+        normalized = normalize_text(version.text)
         out.append(
             CorpusNode(
                 id=node_id,
                 effective_from=version.effective_from,
                 effective_to=version.effective_to,
                 instrument=spec.instrument,
-                citation_label=f"{raw.label}, {spec.citation_suffix}",
-                text=version.text.strip(),
-                text_hash=text_hash(version.text),
+                citation_label=f"{label}, {spec.citation_suffix}",
+                text=normalized,
+                text_hash=text_hash(normalized),
                 parent_id=parent_id,
             )
         )
@@ -51,18 +87,55 @@ def _flatten(
         _flatten(child, node_id, node_id, spec, out)
 
 
-def load_corpus_file(path: Path) -> list[CorpusNode]:
-    spec = CorpusFile.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+def _parse_yaml(path: Path) -> Any:
+    text = path.read_text(encoding="utf-8")
+    try:
+        return yaml.load(text, Loader=_StrictLoader)
+    except yaml.YAMLError as err:
+        raise CorpusValidationError(f"{path}: {err}") from err
+
+
+def _load_spec(path: Path) -> CorpusFile:
+    data = _parse_yaml(path)
+    try:
+        return CorpusFile.model_validate(data)
+    except PydanticValidationError as err:
+        raise CorpusValidationError(f"{path}: {err}") from err
+
+
+def _load_and_flatten(path: Path) -> tuple[CorpusFile, list[CorpusNode]]:
+    spec = _load_spec(path)
     out: list[CorpusNode] = []
     for raw in spec.nodes:
         _flatten(raw, None, spec.id_prefix, spec, out)
-    validate_corpus(out)
-    return out
+    try:
+        validate_corpus(out)
+    except CorpusValidationError as err:
+        raise CorpusValidationError(f"{path}: {err}") from err
+    return spec, out
+
+
+def load_corpus_file(path: Path) -> list[CorpusNode]:
+    _, nodes = _load_and_flatten(path)
+    return nodes
 
 
 def load_corpus_dir(directory: Path) -> list[CorpusNode]:
+    paths = sorted({*directory.glob("*.yaml"), *directory.glob("*.yml")}, key=lambda p: p.name)
+    if not paths:
+        raise CorpusValidationError(f"{directory}: no corpus files (*.yaml or *.yml) found")
+
     nodes: list[CorpusNode] = []
-    for path in sorted(directory.glob("*.yaml")):
-        nodes.extend(load_corpus_file(path))
+    prefix_sources: dict[str, str] = {}
+    for path in paths:
+        spec, file_nodes = _load_and_flatten(path)
+        if spec.id_prefix in prefix_sources:
+            raise CorpusValidationError(
+                f"id prefix {spec.id_prefix!r} used by both "
+                f"{prefix_sources[spec.id_prefix]} and {path.name}"
+            )
+        prefix_sources[spec.id_prefix] = path.name
+        nodes.extend(file_nodes)
+
     validate_corpus(nodes)
     return nodes
