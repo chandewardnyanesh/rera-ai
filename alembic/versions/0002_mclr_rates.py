@@ -2,7 +2,7 @@
 
 Revision ID: 0002
 Revises: 0001
-Create Date: 2026-09-16 02:23:58.440258
+Create Date: 2026-09-16 02:32:05.947718
 
 """
 
@@ -26,8 +26,15 @@ def upgrade() -> None:
         sa.Column("effective_from", sa.Date(), nullable=False),
         sa.Column("annual_rate", sa.Numeric(precision=6, scale=4), nullable=False),
         sa.Column("source", sa.String(length=256), nullable=False),
+        sa.Column(
+            "recorded_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=False,
+        ),
         sa.CheckConstraint(
-            "annual_rate > 0 AND annual_rate < 1", name=op.f("ck_mclr_rates_rate_is_fraction")
+            "annual_rate >= 0.01 AND annual_rate <= 0.30",
+            name=op.f("ck_mclr_rates_rate_is_plausible_fraction"),
         ),
         sa.PrimaryKeyConstraint("effective_from", name=op.f("pk_mclr_rates")),
     )
