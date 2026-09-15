@@ -1,13 +1,22 @@
+import re
 from datetime import date
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, Strict, field_validator, model_validator
 
 from packages.core.corpus.models import INSTRUMENTS
 
+_ID_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+StrictDate = Annotated[date, Strict()]
+StrictOptionalDate = Annotated[date, Strict()] | None
+
 
 def _validate_id_segment(value: str) -> str:
-    if not value.strip() or "/" in value:
-        raise ValueError(f"id {value!r} must be non-empty and must not contain '/'")
+    if not _ID_SEGMENT_RE.match(value):
+        raise ValueError(
+            f"id {value!r} must match {_ID_SEGMENT_RE.pattern} (no '/', spaces, or punctuation)"
+        )
     return value
 
 
@@ -20,8 +29,8 @@ def _validate_not_blank(value: str, what: str) -> str:
 class RawVersion(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    effective_from: date
-    effective_to: date | None = None
+    effective_from: StrictDate
+    effective_to: StrictOptionalDate = None
     text: str
     label: str | None = None
 
@@ -86,9 +95,9 @@ class CorpusFile(BaseModel):
     instrument: str
     id_prefix: str
     citation_suffix: str
-    effective_from: date
-    effective_to: date | None = None
-    nodes: list[RawNode]
+    effective_from: StrictDate
+    effective_to: StrictOptionalDate = None
+    nodes: list[RawNode] = Field(min_length=1)
 
     @field_validator("instrument")
     @classmethod

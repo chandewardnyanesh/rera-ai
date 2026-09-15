@@ -128,7 +128,7 @@ nodes:
     text: "Wording."
 """,
     )
-    with pytest.raises(CorpusValidationError, match="must not contain '/'"):
+    with pytest.raises(CorpusValidationError, match="no '/', spaces, or punctuation"):
         load_corpus_file(path)
 
 
@@ -363,3 +363,109 @@ nodes:
 def test_load_corpus_dir_rejects_empty_directory(tmp_path: Path) -> None:
     with pytest.raises(CorpusValidationError, match="no corpus files"):
         load_corpus_dir(tmp_path)
+
+
+def test_merge_keys_are_supported(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "X Act"
+effective_from: 2017-05-01
+nodes:
+  - <<: &defaults {label: "Section 1"}
+    id: s1
+    text: "Wording."
+""",
+    )
+    nodes = {n.id: n for n in load_corpus_file(path)}
+    assert nodes["X/s1"].citation_label == "Section 1, X Act"
+
+
+def test_explicit_key_overrides_merged_key(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "X Act"
+effective_from: 2017-05-01
+nodes:
+  - <<: &defaults {label: "Default Label"}
+    id: s1
+    label: "Explicit Label"
+    text: "Wording."
+""",
+    )
+    nodes = {n.id: n for n in load_corpus_file(path)}
+    assert nodes["X/s1"].citation_label == "Explicit Label, X Act"
+
+
+def test_empty_node_list_is_rejected(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "X Act"
+effective_from: 2017-05-01
+nodes: []
+""",
+    )
+    with pytest.raises(CorpusValidationError):
+        load_corpus_file(path)
+
+
+def test_padded_id_is_rejected(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "X Act"
+effective_from: 2017-05-01
+nodes:
+  - id: " s1"
+    label: "Section 1"
+    text: "Wording."
+""",
+    )
+    with pytest.raises(CorpusValidationError, match="must match"):
+        load_corpus_file(path)
+
+
+def test_integer_date_is_rejected(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "X Act"
+effective_from: 1514764800
+nodes:
+  - id: s1
+    label: "Section 1"
+    text: "Wording."
+""",
+    )
+    with pytest.raises(CorpusValidationError):
+        load_corpus_file(path)
+
+
+def test_uppercase_extension_is_loaded(tmp_path: Path) -> None:
+    (tmp_path / "INSTRUMENT.YAML").write_text(
+        """
+instrument: act
+id_prefix: X
+citation_suffix: "X Act"
+effective_from: 2017-05-01
+nodes:
+  - id: s1
+    label: "Section 1"
+    text: "Wording."
+""",
+        encoding="utf-8",
+    )
+    ids = {n.id for n in load_corpus_dir(tmp_path)}
+    assert ids == {"X/s1"}

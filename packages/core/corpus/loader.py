@@ -17,8 +17,21 @@ def _construct_mapping_no_duplicates(
     assert isinstance(node, yaml.MappingNode)
     seen: set[Any] = set()
     for key_node, _ in node.value:
+        # Merge keys (`<<: *anchor`) haven't been flattened yet at this point —
+        # PyYAML only expands them inside construct_mapping below. Constructing
+        # one directly would fail with "could not determine a constructor for
+        # the tag 'tag:yaml.org,2002:merge'", so skip the duplicate check for
+        # it and let construct_mapping merge it in as usual.
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            continue
         key = loader.construct_object(key_node, deep=deep)
-        if key in seen:
+        try:
+            is_duplicate = key in seen
+        except TypeError:
+            # Unhashable key (e.g. a list or dict used as a key): let
+            # construct_mapping raise PyYAML's own ConstructorError for it.
+            continue
+        if is_duplicate:
             raise yaml.constructor.ConstructorError(
                 "while constructing a mapping",
                 node.start_mark,
@@ -77,7 +90,7 @@ def _flatten(
                 effective_from=version.effective_from,
                 effective_to=version.effective_to,
                 instrument=spec.instrument,
-                citation_label=f"{label}, {spec.citation_suffix}",
+                citation_label=normalize_text(f"{label}, {spec.citation_suffix}"),
                 text=normalized,
                 text_hash=text_hash(normalized),
                 parent_id=parent_id,
@@ -121,7 +134,10 @@ def load_corpus_file(path: Path) -> list[CorpusNode]:
 
 
 def load_corpus_dir(directory: Path) -> list[CorpusNode]:
-    paths = sorted({*directory.glob("*.yaml"), *directory.glob("*.yml")}, key=lambda p: p.name)
+    paths = sorted(
+        {p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in (".yaml", ".yml")},
+        key=lambda p: p.name,
+    )
     if not paths:
         raise CorpusValidationError(f"{directory}: no corpus files (*.yaml or *.yml) found")
 

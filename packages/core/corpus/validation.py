@@ -69,7 +69,9 @@ def validate_corpus(nodes: Sequence[CorpusNode]) -> None:
         if not _covered(parent_windows, node.effective_from, node.effective_to):
             problems.append(
                 f"{node.id}: window [{node.effective_from}, {node.effective_to}) outside "
-                f"parent {node.parent_id} coverage"
+                f"parent {node.parent_id} coverage "
+                f"(a plain 'text:' node is in force for the whole file window; "
+                f"use 'versions:' to give it a narrower window)"
             )
 
     if problems:
