@@ -1,5 +1,9 @@
 import base64
+import os
+import subprocess
+import sys
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -47,12 +51,15 @@ def test_production_refuses_development_secrets() -> None:
 
 
 def test_production_refuses_the_console_otp_sender() -> None:
-    real_key = base64.b64encode(b"k" * 32).decode()
+    # Needs to clear the OTP-length, master-key, and storage-endpoint checks first
+    # to actually exercise the console-sender guard — not a weakening of the test.
+    real_key = base64.b64encode(bytes(range(32))).decode()
     with pytest.raises(ValidationError, match="console OTP sender"):
         Settings(
             environment="production",
-            otp_secret="a-real-secret-value",
+            otp_secret="a-real-secret-value-that-is-at-least-32-chars",
             master_key_b64=real_key,
+            s3_endpoint_url="https://account.r2.cloudflarestorage.com",
         )
 
 
@@ -64,3 +71,63 @@ def test_development_defaults_are_the_published_dev_values() -> None:
 
 def test_secrets_do_not_appear_in_repr() -> None:
     assert DEV_OTP_SECRET not in repr(Settings())
+
+
+def test_production_refuses_an_alternate_encoding_of_the_dev_key() -> None:
+    alternate_encoding = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB="
+    assert base64.b64decode(alternate_encoding, validate=True) == b"\x00" * 32
+    with pytest.raises(ValidationError, match="development master key"):
+        Settings(
+            environment="production",
+            otp_secret="a-real-secret-value-that-is-at-least-32-chars",
+            master_key_b64=alternate_encoding,
+        )
+
+
+def test_production_refuses_a_constant_master_key() -> None:
+    constant_key = base64.b64encode(b"k" * 32).decode()
+    with pytest.raises(ValidationError, match="development master key"):
+        Settings(
+            environment="production",
+            otp_secret="a-real-secret-value-that-is-at-least-32-chars",
+            master_key_b64=constant_key,
+        )
+
+
+def test_production_requires_a_long_otp_secret() -> None:
+    with pytest.raises(ValidationError, match="at least 32 characters"):
+        Settings(
+            environment="production",
+            otp_secret="short",
+            master_key_b64=base64.b64encode(bytes(range(32))).decode(),
+            s3_endpoint_url="https://account.r2.cloudflarestorage.com",
+        )
+
+
+def test_production_requires_a_real_storage_endpoint() -> None:
+    with pytest.raises(ValidationError, match="S3_ENDPOINT_URL"):
+        Settings(
+            environment="production",
+            otp_secret="a-real-secret-value-that-is-at-least-32-chars",
+            master_key_b64=base64.b64encode(bytes(range(32))).decode(),
+        )
+
+
+def test_configuration_errors_do_not_echo_secrets() -> None:
+    env = os.environ.copy()
+    env["ENVIRONMENT"] = "production"
+    env["OTP_SECRET"] = "leaky-secret-value-that-is-long-enough-123"
+    env["MASTER_KEY_B64"] = "not base64 leaky"
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import packages.core.settings"],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode != 0
+    assert "invalid configuration" in result.stderr
+    assert "leaky" not in result.stderr
+    assert "leaky" not in result.stdout

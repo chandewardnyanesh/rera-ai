@@ -2,8 +2,9 @@ import base64
 import binascii
 from decimal import Decimal
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from packages.core.relief.rate_periods import validate_spread
@@ -69,8 +70,14 @@ class Settings(BaseSettings):
             return self
         if self.otp_secret.get_secret_value() == DEV_OTP_SECRET:
             raise ValueError("production must not use the development OTP secret")
-        if self.master_key_b64.get_secret_value() == DEV_MASTER_KEY_B64:
+        if len(self.otp_secret.get_secret_value()) < 32:
+            raise ValueError("production OTP secret must be at least 32 characters")
+        key = self.master_key()
+        if key == base64.b64decode(DEV_MASTER_KEY_B64) or len(set(key)) == 1:
             raise ValueError("production must not use the development master key")
+        endpoint_host = urlsplit(self.s3_endpoint_url or "").hostname
+        if self.s3_endpoint_url is None or endpoint_host in ("localhost", "127.0.0.1"):
+            raise ValueError("production must set S3_ENDPOINT_URL to the real object store")
         if self.otp_sender == "console":
             raise ValueError("production must not use the console OTP sender")
         return self
@@ -79,4 +86,16 @@ class Settings(BaseSettings):
         return base64.b64decode(self.master_key_b64.get_secret_value())
 
 
-settings = Settings()
+def load_settings() -> Settings:
+    """Build settings, reporting problems without echoing any submitted value."""
+    try:
+        return Settings()
+    except ValidationError as err:
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in e['loc']) or 'settings'}: {e['msg']}"
+            for e in err.errors(include_input=False, include_url=False)
+        )
+        raise RuntimeError(f"invalid configuration: {problems}") from None
+
+
+settings = load_settings()
