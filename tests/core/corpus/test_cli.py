@@ -31,3 +31,10 @@ def test_dry_run_validates_and_writes_nothing(capsys: pytest.CaptureFixture[str]
 def test_invalid_corpus_exits_non_zero(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main([str(tmp_path), "--dry-run"]) == 1
     assert "no corpus files" in capsys.readouterr().err
+
+
+def test_missing_directory_is_a_clean_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main([str(tmp_path / "missing"), "--dry-run"]) == 1
+    assert "not a directory" in capsys.readouterr().err
