@@ -2749,7 +2749,12 @@ Carried forward from Plan 1 reviews, to be addressed in Plan 2:
 - `replace_corpus` deletes and reinserts everything. Before embeddings or stored
   citations exist, move to a diff-upsert keyed on `(id, effective_from)` that
   re-embeds only when `text_hash` changes, and never hard-deletes a cited version.
-- Derive `as_of` explicitly from Asia/Kolkata rather than server-local time.
+- Add a `scripts/load_corpus.py` entry point: `replace_corpus` and the resolver are
+  built and tested, but nothing yet loads `corpus-data/` into a running database.
+- The API's `ValueError` -> 422 handler returns core error text verbatim. Before real
+  traffic, map domain errors to user-facing messages instead.
+- Triage bounds `as_of` by today in Asia/Kolkata (done in Plan 1); later stages that
+  compute 'today' must use the same `today_ist()` rather than server-local time.
 - Every item in `docs/legal-verification.md` must be confirmed by the retained
   advocate before launch.
 
