@@ -1,3 +1,27 @@
+"""One-time-code issuance and verification.
+
+Abuse limits, and why they hold:
+
+- Issuance and verification are serialised per destination with a
+  transaction-scoped Postgres advisory lock (`_lock_destination`). Without it,
+  concurrent requests each read the "recent challenges" count before any of
+  them commits, so a burst of parallel calls can each pass the rate-limit
+  check and all succeed — this was proven with 6 parallel requests all
+  issuing a code for the same destination. Locking per destination at the
+  start of the transaction means every rival waits for the current one to
+  commit (or roll back) before it can count anything, closing that window.
+- `MAX_CHALLENGES_PER_WINDOW` (3 per 15 minutes) bounds how fast someone can
+  request codes; `MAX_CHALLENGES_PER_DAY` (10 per 24h) bounds the total for a
+  day even if requests are spread out to dodge the 15-minute window.
+- `MAX_ATTEMPTS` (5 per challenge) bounds guesses against one code, but a new
+  challenge resets that counter — so `MAX_FAILED_ATTEMPTS_PER_DAY` (15 per 24h,
+  counting only challenges never successfully consumed) bounds total guesses
+  against a destination across every challenge issued to it that day.
+- Worst case: at most 15 guesses/day against a uniformly random 6-digit code
+  (1 in 10**6) gives a per-year compromise probability of
+  1 - (1 - 15/10**6)**365 ≈ 0.546%.
+"""
+
 import hashlib
 import hmac
 import logging
@@ -20,6 +44,9 @@ OTP_TTL = timedelta(minutes=10)
 MAX_ATTEMPTS = 5
 MAX_CHALLENGES_PER_WINDOW = 3
 CHALLENGE_WINDOW = timedelta(minutes=15)
+MAX_CHALLENGES_PER_DAY = 10
+MAX_FAILED_ATTEMPTS_PER_DAY = 15
+LOCKOUT_WINDOW = timedelta(hours=24)
 
 
 class OtpError(ValueError):
@@ -56,6 +83,25 @@ def hash_code(code: str, *, secret: bytes, challenge_id: uuid.UUID) -> str:
     return hmac.new(secret, message, hashlib.sha256).hexdigest()
 
 
+def _lock_destination(session: Session, destination: str) -> None:
+    """Serialise OTP work per destination until the transaction ends."""
+    session.execute(select(func.pg_advisory_xact_lock(func.hashtext(destination))))
+
+
+def _failed_attempts(session: Session, destination: str, now: datetime) -> int:
+    """Sum of `attempts` for this destination's never-consumed challenges in the lockout window."""
+    total = session.scalar(
+        select(func.coalesce(func.sum(OtpChallenge.attempts), 0))
+        .select_from(OtpChallenge)
+        .where(
+            OtpChallenge.destination == destination,
+            OtpChallenge.created_at > now - LOCKOUT_WINDOW,
+            OtpChallenge.consumed_at.is_(None),
+        )
+    )
+    return total or 0
+
+
 def request_otp(
     session: Session,
     *,
@@ -66,6 +112,8 @@ def request_otp(
     now: datetime,
 ) -> uuid.UUID:
     """Issue a code for an already-normalised destination and send it."""
+    _lock_destination(session, destination)
+
     recent = session.scalar(
         select(func.count())
         .select_from(OtpChallenge)
@@ -74,8 +122,18 @@ def request_otp(
             OtpChallenge.created_at > now - CHALLENGE_WINDOW,
         )
     )
-    if (recent or 0) >= MAX_CHALLENGES_PER_WINDOW:
+    daily = session.scalar(
+        select(func.count())
+        .select_from(OtpChallenge)
+        .where(
+            OtpChallenge.destination == destination,
+            OtpChallenge.created_at > now - LOCKOUT_WINDOW,
+        )
+    )
+    if (recent or 0) >= MAX_CHALLENGES_PER_WINDOW or (daily or 0) >= MAX_CHALLENGES_PER_DAY:
         raise TooManyRequests("too many codes requested; please try again later")
+    if _failed_attempts(session, destination, now) >= MAX_FAILED_ATTEMPTS_PER_DAY:
+        raise TooManyRequests("too many failed attempts; please try again later")
 
     challenge_id = uuid.uuid4()
     code = f"{secrets.randbelow(10**6):06d}"
@@ -112,8 +170,13 @@ def verify_otp(
     challenge = session.get(OtpChallenge, challenge_id, with_for_update=True)
     if challenge is None or challenge.consumed_at is not None or challenge.expires_at <= now:
         raise InvalidCode("this code is invalid or has expired")
+
+    _lock_destination(session, challenge.destination)
+
     if challenge.attempts >= MAX_ATTEMPTS:
         raise InvalidCode("too many attempts; please request a new code")
+    if _failed_attempts(session, challenge.destination, now) >= MAX_FAILED_ATTEMPTS_PER_DAY:
+        raise InvalidCode("too many failed attempts; please try again later")
 
     challenge.attempts += 1
     expected = hash_code(code, secret=secret, challenge_id=challenge.id)
