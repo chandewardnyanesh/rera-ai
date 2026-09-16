@@ -25,7 +25,8 @@ def normalize_indian_mobile(raw: str) -> str:
         digits = digits[4:]
     elif digits.startswith("91") and len(digits) == 12:
         digits = digits[2:]
-    elif digits.startswith("0") and len(digits) == 11:
+    # A trunk zero may follow the country code ("+91 (0) 98200 12345") or stand alone.
+    if digits.startswith("0") and len(digits) == 11:
         digits = digits[1:]
     if not _INDIAN_MOBILE.fullmatch(digits):
         raise InvalidIdentifier("enter a 10-digit Indian mobile number")
@@ -34,7 +35,8 @@ def normalize_indian_mobile(raw: str) -> str:
 
 def normalize_email(raw: str) -> str:
     """Return a trimmed, lowercased email address."""
-    value = raw.strip().lower()
+    # A trailing dot is a fully-qualified domain; the mailbox is the same without it.
+    value = raw.strip().lower().rstrip(".")
     if len(value) > 254 or not _EMAIL.fullmatch(value):
         raise InvalidIdentifier("enter a valid email address")
     return value

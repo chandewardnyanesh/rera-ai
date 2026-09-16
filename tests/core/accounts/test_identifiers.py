@@ -18,6 +18,8 @@ from packages.core.accounts.identifiers import (
         "09820012345",
         "0091 9820012345",
         "(+91) 98200 12345",
+        "+91 (0) 98200 12345",
+        "+91-0-98200-12345",
     ],
 )
 def test_indian_mobile_forms_normalise_to_e164(raw: str) -> None:
@@ -58,3 +60,7 @@ def test_invalid_emails_are_rejected(raw: str) -> None:
 def test_overlong_email_is_rejected() -> None:
     with pytest.raises(InvalidIdentifier):
         normalize_email("a" * 250 + "@example.com")
+
+
+def test_trailing_dot_in_email_is_dropped() -> None:
+    assert normalize_email("Buyer@Example.com.") == "buyer@example.com"
