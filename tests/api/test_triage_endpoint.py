@@ -1,11 +1,13 @@
+import logging
 from datetime import date
 from decimal import Decimal
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from apps.api.deps import get_rate_changes
-from apps.api.main import app
+from apps.api.main import GENERIC_UNPROCESSABLE, app
 from packages.core.relief.models import MclrRate
 from packages.core.relief.rate_periods import RateChange
 
@@ -125,3 +127,15 @@ def test_rate_history_is_read_from_the_database(db_session: Session) -> None:
     )
     db_session.flush()
     assert RateChange(date(1996, 1, 1), Decimal("0.0900")) in get_rate_changes(db_session)
+
+
+def test_domain_errors_are_logged_not_echoed(
+    seeded_rates: list[RateChange], caplog: pytest.LogCaptureFixture
+) -> None:
+    seeded_rates.append(seeded_rates[0])  # duplicate date: the interest engine refuses it
+    with caplog.at_level(logging.WARNING, logger="rera.api"):
+        response = client.post("/v1/triage", json=REQUEST)
+    assert response.status_code == 422
+    assert response.json() == {"detail": GENERIC_UNPROCESSABLE}
+    assert "duplicate" not in response.text
+    assert "duplicate" in caplog.text

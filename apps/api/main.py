@@ -1,3 +1,4 @@
+import logging
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated
@@ -14,6 +15,12 @@ from packages.core.settings import settings
 from packages.core.triage import TriageInput, run_triage
 
 IST = ZoneInfo("Asia/Kolkata")
+
+logger = logging.getLogger("rera.api")
+
+GENERIC_UNPROCESSABLE = (
+    "We could not process these details. Please check the dates and amounts you entered."
+)
 
 
 def today_ist() -> date:
@@ -64,7 +71,10 @@ class TriageResponse(BaseModel):
 
 @app.exception_handler(ValueError)
 async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
-    return JSONResponse(status_code=422, content={"detail": str(exc)})
+    logger.warning(
+        "rejected by domain validation: %s %s: %s", request.method, request.url.path, exc
+    )
+    return JSONResponse(status_code=422, content={"detail": GENERIC_UNPROCESSABLE})
 
 
 @app.get("/health")
