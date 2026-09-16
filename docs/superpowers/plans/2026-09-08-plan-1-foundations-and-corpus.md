@@ -2025,23 +2025,38 @@ git commit -m "feat: add possession delay computation with grace period handling
 
 ### Task 11: Golden-case fixture harness
 
-The regression suite that lets you change prompts and corpus without silently
-breaking relief figures. A rupee of drift fails CI.
+> **Revised after Task 9 review.** s.18 gives the allottee an election, and the
+> two remedies produce different figures: **withdrawal** (refund of amounts paid
+> plus interest from each payment date) and **stay in the project** (interest for
+> every month of delay, running from the effective possession due date). Every
+> golden case locks BOTH figures, so a change that silently swaps one remedy for
+> the other fails CI.
+
+The regression suite that lets you change prompts, corpus, or calculators without
+silently breaking rupee figures. A one-rupee drift fails CI.
 
 **Files:**
-- Create: `tests/fixtures/cases/case_001_flat_rate.yaml`
-- Create: `tests/golden/test_golden_cases.py`
-- Test: same file
+- Create: `tests/fixtures/cases/case_001_flat_rate_delay.yaml`
+- Create: `tests/fixtures/cases/case_002_delivered_late.yaml`
+- Create: `tests/fixtures/cases/case_003_two_tranches_rate_change.yaml`
+- Create: `tests/fixtures/cases/case_004_not_yet_due.yaml`
+- Create: `tests/golden/__init__.py`, `tests/golden/test_golden_cases.py`
 
-- [ ] **Step 1: Create the fixture**
+- [ ] **Step 1: Create the four fixtures**
 
-Create `tests/fixtures/cases/case_001_flat_rate.yaml`:
+Every `expected` figure below was computed by hand and is independently verified.
+`until` is always the case's `measured_to` (the handover date when possession was
+given, otherwise the assessment date).
+
+`tests/fixtures/cases/case_001_flat_rate_delay.yaml`:
 
 ```yaml
-name: "Flat-rate delay, single tranche"
+name: "Flat rate, single tranche, possession still not given"
 description: >-
-  One payment of Rs 10,00,000 made 2021-01-01. Promised possession 2020-12-31
-  with a 6 month grace period. No possession as of 2022-01-01.
+  Rs 10,00,000 paid on 2021-01-01. Possession promised 2020-12-31 with a 6 month
+  grace period, so due 2021-06-30. No possession as of 2022-01-01: 185 days late.
+  Withdrawal interest runs 365 days from payment; delay interest runs 185 days
+  from the due date.
 inputs:
   promised_date: 2020-12-31
   grace_period_months: 6
@@ -2056,13 +2071,114 @@ inputs:
       amount: "1000000"
 expected:
   delay_status: delayed
+  has_claim: true
   effective_due_date: 2021-06-30
   delay_days: 185
+  measured_to: 2022-01-01
   total_principal: "1000000"
-  total_interest: "120000.00"
+  withdrawal_interest: "120000.00"
+  delay_interest: "60821.92"
 ```
 
-- [ ] **Step 2: Write the failing test**
+`tests/fixtures/cases/case_002_delivered_late.yaml`:
+
+```yaml
+name: "Possession delivered late, single rate"
+description: >-
+  Rs 20,00,000 paid on 2019-01-01. Possession promised 2019-12-31, no grace.
+  Handed over 2020-12-31 — 366 days late (2020 is a leap year). Interest is
+  measured to the handover date, not to the later assessment date.
+inputs:
+  promised_date: 2019-12-31
+  grace_period_months: 0
+  possession_given_on: 2020-12-31
+  as_of: 2021-06-01
+  spread: "0.02"
+  rates:
+    - effective_from: 2019-01-01
+      mclr: "0.0900"
+  tranches:
+    - paid_on: 2019-01-01
+      amount: "2000000"
+expected:
+  delay_status: delivered_late
+  has_claim: true
+  effective_due_date: 2019-12-31
+  delay_days: 366
+  measured_to: 2020-12-31
+  total_principal: "2000000"
+  withdrawal_interest: "440000.00"
+  delay_interest: "220602.74"
+```
+
+`tests/fixtures/cases/case_003_two_tranches_rate_change.yaml`:
+
+```yaml
+name: "Two tranches spanning an MCLR change"
+description: >-
+  Rs 5,00,000 paid 2021-01-01 and Rs 3,00,000 paid 2021-10-01. Possession due
+  2021-03-31, none given as of 2022-01-01: 276 days late. MCLR rises from 10% to
+  11% on 2021-07-01, so the effective rate goes 12% -> 13%. The second tranche was
+  paid after the due date, so it accrues from its own payment date under both
+  remedies.
+inputs:
+  promised_date: 2021-03-31
+  grace_period_months: 0
+  possession_given_on: null
+  as_of: 2022-01-01
+  spread: "0.02"
+  rates:
+    - effective_from: 2020-01-01
+      mclr: "0.1000"
+    - effective_from: 2021-07-01
+      mclr: "0.1100"
+  tranches:
+    - paid_on: 2021-01-01
+      amount: "500000"
+    - paid_on: 2021-10-01
+      amount: "300000"
+expected:
+  delay_status: delayed
+  has_claim: true
+  effective_due_date: 2021-03-31
+  delay_days: 276
+  measured_to: 2022-01-01
+  total_principal: "800000"
+  withdrawal_interest: "72350.68"
+  delay_interest: "57720.55"
+```
+
+`tests/fixtures/cases/case_004_not_yet_due.yaml`:
+
+```yaml
+name: "Possession not yet due"
+description: >-
+  Payments made, but the promised date plus grace has not arrived. No s.18 claim,
+  so no interest figures are asserted.
+inputs:
+  promised_date: 2030-01-01
+  grace_period_months: 6
+  possession_given_on: null
+  as_of: 2026-01-01
+  spread: "0.02"
+  rates:
+    - effective_from: 2020-01-01
+      mclr: "0.1000"
+  tranches:
+    - paid_on: 2021-01-01
+      amount: "1000000"
+expected:
+  delay_status: not_yet_due
+  has_claim: false
+  effective_due_date: 2030-07-01
+  delay_days: 0
+  measured_to: 2026-01-01
+  total_principal: "1000000"
+  withdrawal_interest: null
+  delay_interest: null
+```
+
+- [ ] **Step 2: Write the failing harness**
 
 Create `tests/golden/test_golden_cases.py`:
 
@@ -2070,6 +2186,7 @@ Create `tests/golden/test_golden_cases.py`:
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -2082,8 +2199,33 @@ CASE_DIR = Path("tests/fixtures/cases")
 CASE_FILES = sorted(CASE_DIR.glob("*.yaml"))
 
 
-def _load(path: Path) -> dict:
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
+def _load(path: Path) -> dict[str, Any]:
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    return data
+
+
+def _rates(inputs: dict[str, Any]) -> list[RateChange]:
+    return [
+        RateChange(effective_from=r["effective_from"], mclr=Decimal(r["mclr"]))
+        for r in inputs["rates"]
+    ]
+
+
+def _tranches(inputs: dict[str, Any]) -> list[Tranche]:
+    return [
+        Tranche(paid_on=t["paid_on"], amount=Decimal(t["amount"]))
+        for t in inputs["tranches"]
+    ]
+
+
+def test_at_least_one_golden_case_exists() -> None:
+    assert CASE_FILES, "golden case suite must not be empty"
+
+
+def test_fixture_dates_parse_as_dates() -> None:
+    case = _load(CASE_FILES[0])
+    assert isinstance(case["inputs"]["promised_date"], date)
 
 
 @pytest.mark.parametrize("path", CASE_FILES, ids=lambda p: p.stem)
@@ -2098,63 +2240,81 @@ def test_golden_case(path: Path) -> None:
         as_of=inputs["as_of"],
     )
     assert delay.status.value == expected["delay_status"]
+    assert delay.has_claim is expected["has_claim"]
     assert delay.effective_due_date == expected["effective_due_date"]
     assert delay.delay_days == expected["delay_days"]
+    assert delay.measured_to == expected["measured_to"]
 
-    interest = compute_interest(
-        tranches=[
-            Tranche(paid_on=t["paid_on"], amount=Decimal(t["amount"]))
-            for t in inputs["tranches"]
-        ],
-        until=inputs["as_of"],
-        rates=[
-            RateChange(effective_from=r["effective_from"], mclr=Decimal(r["mclr"]))
-            for r in inputs["rates"]
-        ],
-        spread=Decimal(inputs["spread"]),
-    )
-    assert interest.total_principal == Decimal(expected["total_principal"])
-    assert interest.total_interest == Decimal(expected["total_interest"])
+    common = {
+        "tranches": _tranches(inputs),
+        "until": delay.measured_to,
+        "rates": _rates(inputs),
+        "spread": Decimal(inputs["spread"]),
+    }
+
+    if not delay.has_claim:
+        assert expected["withdrawal_interest"] is None
+        assert expected["delay_interest"] is None
+        return
+
+    withdrawal = compute_interest(**common)
+    delay_interest = compute_interest(**common, accrue_from=delay.effective_due_date)
+
+    assert withdrawal.total_principal == Decimal(expected["total_principal"])
+    assert withdrawal.total_interest == Decimal(expected["withdrawal_interest"])
+    assert delay_interest.total_interest == Decimal(expected["delay_interest"])
+
+    # The annexed working must add up to the figure that is pleaded.
+    assert sum(line.interest for line in withdrawal.lines) == withdrawal.total_interest
+    assert sum(line.interest for line in delay_interest.lines) == delay_interest.total_interest
 
 
-def test_at_least_one_golden_case_exists() -> None:
-    assert CASE_FILES, "golden case suite must not be empty"
-
-
-def test_fixture_dates_parse_as_dates() -> None:
-    case = _load(CASE_FILES[0])
-    assert isinstance(case["inputs"]["promised_date"], date)
+@pytest.mark.parametrize("path", CASE_FILES, ids=lambda p: p.stem)
+def test_delay_interest_never_exceeds_withdrawal_interest(path: Path) -> None:
+    """Delay interest starts no earlier than withdrawal interest, so it is never larger."""
+    case = _load(path)
+    inputs, expected = case["inputs"], case["expected"]
+    if not expected["has_claim"]:
+        pytest.skip("no claim")
+    assert Decimal(expected["delay_interest"]) <= Decimal(expected["withdrawal_interest"])
 ```
 
-- [ ] **Step 3: Run the test to verify it fails**
+Create empty `tests/golden/__init__.py`.
 
-Run: `python -m pytest tests/golden/test_golden_cases.py -v`
-Expected: FAIL — `ModuleNotFoundError: No module named 'tests.golden'` (create
-`tests/golden/__init__.py`), then the parametrised case should PASS once the
-package exists, since Tasks 9 and 10 are already implemented.
+- [ ] **Step 3: Run the harness**
 
-- [ ] **Step 4: Create the package marker and re-run**
+Run: `.venv/bin/python -m pytest tests/golden -v`
+Expected: 10 passed (2 + 4 parametrised + 4 parametrised)
 
-Run: `touch tests/golden/__init__.py && python -m pytest tests/golden -v`
-Expected: 3 passed
+- [ ] **Step 4: Prove the harness catches drift — do not skip**
 
-- [ ] **Step 5: Verify the harness actually catches drift**
+Temporarily change `expected.delay_interest` in `case_001_flat_rate_delay.yaml` to
+`"60821.93"` (one paisa).
+Run: `.venv/bin/python -m pytest tests/golden -q`
+Expected: FAIL on `case_001_flat_rate_delay`. **Revert the fixture.**
 
-Temporarily change `expected.total_interest` in the fixture to `"120001.00"`.
-Run: `python -m pytest tests/golden -v`
-Expected: FAIL. **Revert the fixture.** This step proves the guard works — do not
-skip it.
+Then temporarily change the harness so `delay_interest` is computed WITHOUT
+`accrue_from` (i.e. the withdrawal figure used for both).
+Run: `.venv/bin/python -m pytest tests/golden -q`
+Expected: FAIL on cases 001, 002 and 003 — this is the remedy-swap the suite exists
+to catch. **Revert the harness.**
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 5: Commit**
 
 ```bash
 git add tests/fixtures tests/golden
-git commit -m "test: add golden-case harness guarding relief computations"
+git commit -m "test: add golden cases locking both s.18 remedies"
 ```
 
 ---
 
 ### Task 12: Stage 0 triage service
+
+> **Revised after Task 9 review.** s.18 gives the allottee an ELECTION, and the two
+> remedies produce materially different figures. Triage must present both, clearly
+> labelled — never one number that silently implies the larger remedy. It must also
+> disclose that it treats the whole amount paid as if paid on the first payment
+> date, which overstates interest compared with a full receipt-by-receipt analysis.
 
 Free tier: no documents, no LLM on the critical path. Composes the deterministic
 pieces into the product's public surface.
@@ -2175,33 +2335,74 @@ from decimal import Decimal
 from packages.core.relief.rate_periods import RateChange
 from packages.core.triage import TriageInput, run_triage
 
-RATES = [RateChange(effective_from=date(2020, 1, 1), mclr=Decimal("0.1000"))]
+FLAT = [RateChange(effective_from=date(2020, 1, 1), mclr=Decimal("0.1000"))]
+OLDER = [RateChange(effective_from=date(2019, 1, 1), mclr=Decimal("0.0900"))]
+SPREAD = Decimal("0.02")
+
+DELAYED = TriageInput(
+    rera_no="P51700000001",
+    promised_date=date(2020, 12, 31),
+    grace_period_months=6,
+    possession_given_on=None,
+    total_paid=Decimal("1000000"),
+    first_payment_on=date(2021, 1, 1),
+    as_of=date(2022, 1, 1),
+)
 
 
-def test_triage_flags_delay_and_indicative_interest() -> None:
-    result = run_triage(
-        TriageInput(
-            rera_no="P51700000001",
-            promised_date=date(2020, 12, 31),
-            grace_period_months=6,
-            possession_given_on=None,
-            total_paid=Decimal("1000000"),
-            first_payment_on=date(2021, 1, 1),
-            as_of=date(2022, 1, 1),
-        ),
-        rates=RATES,
-        spread=Decimal("0.02"),
-    )
+def _by_remedy(result: object, remedy: str) -> object:
+    return next(r for r in result.remedies if r.remedy == remedy)  # type: ignore[attr-defined]
+
+
+def test_triage_reports_the_delay() -> None:
+    result = run_triage(DELAYED, rates=FLAT, spread=SPREAD)
     assert result.is_delayed is True
     assert result.delay_days == 185
-    assert result.indicative_interest == Decimal("120000.00")
-    assert "mh.s18.possession_delay" in result.candidate_modules
+    assert result.effective_due_date == date(2021, 6, 30)
+    assert result.candidate_modules == ("mh.s18.possession_delay",)
 
 
-def test_triage_reports_no_delay_when_not_yet_due() -> None:
+def test_triage_offers_both_section_18_remedies() -> None:
+    result = run_triage(DELAYED, rates=FLAT, spread=SPREAD)
+    assert [r.remedy for r in result.remedies] == ["withdraw", "stay"]
+
+    withdraw = _by_remedy(result, "withdraw")
+    assert withdraw.interest == Decimal("120000.00")
+    assert withdraw.amount_claimable == Decimal("1120000.00")
+
+    stay = _by_remedy(result, "stay")
+    assert stay.interest == Decimal("60821.92")
+    assert stay.amount_claimable == Decimal("60821.92")
+
+
+def test_stay_interest_never_exceeds_withdrawal_interest() -> None:
+    result = run_triage(DELAYED, rates=FLAT, spread=SPREAD)
+    assert _by_remedy(result, "stay").interest <= _by_remedy(result, "withdraw").interest
+
+
+def test_delivered_late_measures_to_the_handover_date() -> None:
     result = run_triage(
         TriageInput(
-            rera_no="P51700000001",
+            rera_no="P51700000002",
+            promised_date=date(2019, 12, 31),
+            grace_period_months=0,
+            possession_given_on=date(2020, 12, 31),
+            total_paid=Decimal("2000000"),
+            first_payment_on=date(2019, 1, 1),
+            as_of=date(2021, 6, 1),
+        ),
+        rates=OLDER,
+        spread=SPREAD,
+    )
+    assert result.delay_days == 366
+    assert _by_remedy(result, "withdraw").interest == Decimal("440000.00")
+    assert _by_remedy(result, "stay").interest == Decimal("220602.74")
+
+
+def test_triage_reports_no_claim_when_not_yet_due() -> None:
+    result = run_triage(
+        TriageInput(
+            rera_no="P51700000003",
             promised_date=date(2030, 1, 1),
             grace_period_months=0,
             possession_given_on=None,
@@ -2209,35 +2410,25 @@ def test_triage_reports_no_delay_when_not_yet_due() -> None:
             first_payment_on=date(2021, 1, 1),
             as_of=date(2022, 1, 1),
         ),
-        rates=RATES,
-        spread=Decimal("0.02"),
+        rates=FLAT,
+        spread=SPREAD,
     )
     assert result.is_delayed is False
-    assert result.indicative_interest == Decimal("0.00")
-    assert result.candidate_modules == []
+    assert result.delay_days == 0
+    assert result.remedies == ()
+    assert result.candidate_modules == ()
 
 
-def test_triage_always_returns_the_document_checklist() -> None:
-    result = run_triage(
-        TriageInput(
-            rera_no="P51700000001",
-            promised_date=date(2020, 12, 31),
-            grace_period_months=0,
-            possession_given_on=None,
-            total_paid=Decimal("1000000"),
-            first_payment_on=date(2021, 1, 1),
-            as_of=date(2022, 1, 1),
-        ),
-        rates=RATES,
-        spread=Decimal("0.02"),
-    )
+def test_triage_always_returns_checklist_disclaimer_and_basis() -> None:
+    result = run_triage(DELAYED, rates=FLAT, spread=SPREAD)
     assert "Registered agreement for sale" in result.document_checklist
     assert result.disclaimer.startswith("This is not legal advice")
+    assert "first payment" in result.estimate_basis
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `python -m pytest tests/core/test_triage.py -v`
+Run: `.venv/bin/python -m pytest tests/core/test_triage.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'packages.core.triage'`
 
 - [ ] **Step 3: Write the implementation**
@@ -2250,24 +2441,40 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
-from packages.core.relief.delay import DelayStatus, compute_delay
+from packages.core.relief.delay import compute_delay
 from packages.core.relief.interest import Tranche, compute_interest
 from packages.core.relief.rate_periods import RateChange
 
 DISCLAIMER = (
     "This is not legal advice. RERA AI is a self-help document preparation and "
-    "information tool. Figures shown are indicative and based only on the "
-    "information you provided."
+    "information tool. These figures are indicative, based only on what you "
+    "entered, and are not a prediction of what any authority will award."
 )
 
-DOCUMENT_CHECKLIST = [
+ESTIMATE_BASIS = (
+    "This estimate treats the whole amount you have paid as if it were paid on "
+    "your first payment date. A full analysis computes interest receipt by "
+    "receipt, which usually gives a lower figure."
+)
+
+WITHDRAW_DESCRIPTION = (
+    "Withdraw from the project: a refund of what you have paid, with interest "
+    "from the date of each payment (section 18(1))."
+)
+
+STAY_DESCRIPTION = (
+    "Continue in the project: interest for every month of delay, from the date "
+    "possession fell due until you get possession (proviso to section 18(1))."
+)
+
+DOCUMENT_CHECKLIST = (
     "Registered agreement for sale",
     "All payment receipts and bank statements",
     "Allotment letter",
     "Builder correspondence (email and WhatsApp)",
     "Brochure and advertisements relied on",
     "Possession letter or occupancy certificate, if received",
-]
+)
 
 
 @dataclass(frozen=True)
@@ -2282,13 +2489,25 @@ class TriageInput:
 
 
 @dataclass(frozen=True)
+class RemedyEstimate:
+    """One of the two elections open to an allottee under section 18."""
+
+    remedy: str  # "withdraw" | "stay"
+    description: str
+    interest: Decimal
+    amount_claimable: Decimal
+
+
+@dataclass(frozen=True)
 class TriageResult:
     is_delayed: bool
     delay_days: int
     effective_due_date: date
-    indicative_interest: Decimal
-    candidate_modules: list[str] = field(default_factory=list)
-    document_checklist: list[str] = field(default_factory=lambda: list(DOCUMENT_CHECKLIST))
+    total_paid: Decimal
+    remedies: tuple[RemedyEstimate, ...] = ()
+    candidate_modules: tuple[str, ...] = ()
+    document_checklist: tuple[str, ...] = DOCUMENT_CHECKLIST
+    estimate_basis: str = ESTIMATE_BASIS
     disclaimer: str = DISCLAIMER
 
 
@@ -2298,42 +2517,66 @@ def run_triage(
     rates: Sequence[RateChange],
     spread: Decimal,
 ) -> TriageResult:
+    """Free-tier assessment from a handful of user-entered facts.
+
+    Runs no document processing and calls no language model. When possession is
+    late it returns BOTH section 18 remedies, because the choice between them is
+    the allottee's and they yield different amounts.
+    """
     delay = compute_delay(
         promised_date=data.promised_date,
         grace_period_months=data.grace_period_months,
         possession_given_on=data.possession_given_on,
         as_of=data.as_of,
     )
-    is_delayed = delay.status in (DelayStatus.DELAYED, DelayStatus.DELIVERED_LATE)
 
-    if not is_delayed:
+    if not delay.has_claim:
         return TriageResult(
             is_delayed=False,
             delay_days=0,
             effective_due_date=delay.effective_due_date,
-            indicative_interest=Decimal("0.00"),
-            candidate_modules=[],
+            total_paid=data.total_paid,
         )
 
-    interest = compute_interest(
-        tranches=[Tranche(paid_on=data.first_payment_on, amount=data.total_paid)],
+    tranches = [Tranche(paid_on=data.first_payment_on, amount=data.total_paid)]
+    withdrawal = compute_interest(
+        tranches=tranches, until=delay.measured_to, rates=rates, spread=spread
+    )
+    staying = compute_interest(
+        tranches=tranches,
         until=delay.measured_to,
         rates=rates,
         spread=spread,
+        accrue_from=delay.effective_due_date,
     )
+
     return TriageResult(
         is_delayed=True,
         delay_days=delay.delay_days,
         effective_due_date=delay.effective_due_date,
-        indicative_interest=interest.total_interest,
-        candidate_modules=["mh.s18.possession_delay"],
+        total_paid=data.total_paid,
+        remedies=(
+            RemedyEstimate(
+                remedy="withdraw",
+                description=WITHDRAW_DESCRIPTION,
+                interest=withdrawal.total_interest,
+                amount_claimable=data.total_paid + withdrawal.total_interest,
+            ),
+            RemedyEstimate(
+                remedy="stay",
+                description=STAY_DESCRIPTION,
+                interest=staying.total_interest,
+                amount_claimable=staying.total_interest,
+            ),
+        ),
+        candidate_modules=("mh.s18.possession_delay",),
     )
 ```
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `python -m pytest tests/core/test_triage.py -v`
-Expected: 3 passed
+Run: `.venv/bin/python -m pytest tests/core/test_triage.py -v`
+Expected: 6 passed
 
 - [ ] **Step 5: Write the failing endpoint test**
 
@@ -2346,31 +2589,42 @@ from apps.api.main import app
 
 client = TestClient(app)
 
+REQUEST = {
+    "rera_no": "P51700000001",
+    "promised_date": "2020-12-31",
+    "grace_period_months": 6,
+    "possession_given_on": None,
+    "total_paid": "1000000",
+    "first_payment_on": "2021-01-01",
+    "as_of": "2022-01-01",
+}
 
-def test_triage_endpoint_returns_indicative_figures() -> None:
-    response = client.post(
-        "/v1/triage",
-        json={
-            "rera_no": "P51700000001",
-            "promised_date": "2020-12-31",
-            "grace_period_months": 6,
-            "possession_given_on": None,
-            "total_paid": "1000000",
-            "first_payment_on": "2021-01-01",
-            "as_of": "2022-01-01",
-        },
-    )
+
+def test_triage_endpoint_returns_both_remedies() -> None:
+    response = client.post("/v1/triage", json=REQUEST)
     assert response.status_code == 200
     body = response.json()
     assert body["is_delayed"] is True
     assert body["delay_days"] == 185
-    assert body["indicative_interest"] == "120000.00"
+    assert body["effective_due_date"] == "2021-06-30"
+
+    remedies = {r["remedy"]: r for r in body["remedies"]}
+    assert remedies["withdraw"]["interest"] == "120000.00"
+    assert remedies["withdraw"]["amount_claimable"] == "1120000.00"
+    assert remedies["stay"]["interest"] == "60821.92"
+
     assert body["disclaimer"].startswith("This is not legal advice")
+    assert "first payment" in body["estimate_basis"]
+
+
+def test_triage_endpoint_rejects_a_bad_request() -> None:
+    response = client.post("/v1/triage", json={**REQUEST, "grace_period_months": -1})
+    assert response.status_code == 422
 ```
 
 - [ ] **Step 6: Run it to verify it fails**
 
-Run: `python -m pytest tests/api/test_triage_endpoint.py -v`
+Run: `.venv/bin/python -m pytest tests/api/test_triage_endpoint.py -v`
 Expected: FAIL — 404, route not registered
 
 - [ ] **Step 7: Add the endpoint**
@@ -2382,35 +2636,44 @@ from datetime import date
 from decimal import Decimal
 
 from fastapi import FastAPI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from packages.core.relief.rate_periods import RateChange
 from packages.core.settings import settings
-from packages.core.triage import TriageInput, run_triage
+from packages.core.triage import TriageInput, TriageResult, run_triage
 
 app = FastAPI(title="RERA AI API")
 
-# Seeded MCLR history. Task 7's table replaces this in Plan 2.
+# Seeded MCLR history. Plan 2 replaces this with the mclr_rates table.
 _RATES = [RateChange(effective_from=date(2020, 1, 1), mclr=Decimal("0.1000"))]
 
 
 class TriageRequest(BaseModel):
     rera_no: str
     promised_date: date
-    grace_period_months: int
+    grace_period_months: int = Field(ge=0, le=120)
     possession_given_on: date | None
-    total_paid: Decimal
+    total_paid: Decimal = Field(gt=0)
     first_payment_on: date
     as_of: date
+
+
+class RemedyResponse(BaseModel):
+    remedy: str
+    description: str
+    interest: Decimal
+    amount_claimable: Decimal
 
 
 class TriageResponse(BaseModel):
     is_delayed: bool
     delay_days: int
     effective_due_date: date
-    indicative_interest: Decimal
+    total_paid: Decimal
+    remedies: list[RemedyResponse]
     candidate_modules: list[str]
     document_checklist: list[str]
+    estimate_basis: str
     disclaimer: str
 
 
@@ -2420,27 +2683,25 @@ def health() -> dict[str, str]:
 
 
 @app.post("/v1/triage", response_model=TriageResponse)
-def triage(request: TriageRequest) -> TriageResponse:
-    result = run_triage(
+def triage(request: TriageRequest) -> TriageResult:
+    return run_triage(
         TriageInput(**request.model_dump()),
         rates=_RATES,
         spread=Decimal(settings.interest_spread_over_mclr),
     )
-    return TriageResponse(**vars(result))
 ```
 
 - [ ] **Step 8: Run the full suite**
 
-Run: `python -m pytest -v`
+Run: `.venv/bin/python -m pytest -q`
 Expected: all tests pass
 
 - [ ] **Step 9: Lint, type-check, and commit**
 
 ```bash
-ruff check . && ruff format . && mypy packages apps
+.venv/bin/ruff format . && .venv/bin/ruff check . && .venv/bin/mypy packages apps
 git add packages/core/triage.py apps/api/main.py tests
-git commit -m "feat: add Stage 0 free triage service and endpoint"
-git push
+git commit -m "feat: add Stage 0 triage presenting both s.18 remedies"
 ```
 
 - [ ] **Step 10: Confirm CI is green**
@@ -2458,7 +2719,10 @@ Expected: `success`
 - [ ] Corpus loads from YAML with stable hierarchical IDs and parent links
 - [ ] Citation resolver raises on unknown, not-yet-in-force, and repealed IDs
 - [ ] Interest is computed per tranche across MCLR rate periods, with a full working
-- [ ] Golden-case harness is proven to fail on a one-rupee drift
+- [ ] Both s.18 remedies are computed distinctly: withdrawal interest from each
+      payment date, delay interest from the effective possession due date
+- [ ] Golden-case harness is proven to fail on a one-rupee drift AND on a
+      remedy swap
 - [ ] CI runs ruff, mypy, and pytest on every push, and is green
 
 ## Parallel Non-Code Track
@@ -2475,6 +2739,19 @@ These run alongside and have external lead times. Start them on day 1.
 - [ ] **Day 8** — Obtain professional indemnity insurance quotes
 
 ## Handoff to Plan 2
+
+Carried forward from Plan 1 reviews, to be addressed in Plan 2:
+
+- Replace the seeded `_RATES` in `apps/api/main.py` with the `mclr_rates` table,
+  and add the monthly SBI MCLR ingestion job.
+- Decide how corrections to an already-entered MCLR rate are recorded; today a
+  correction overwrites the row and only `recorded_at` changes.
+- `replace_corpus` deletes and reinserts everything. Before embeddings or stored
+  citations exist, move to a diff-upsert keyed on `(id, effective_from)` that
+  re-embeds only when `text_hash` changes, and never hard-deletes a cited version.
+- Derive `as_of` explicitly from Asia/Kolkata rather than server-local time.
+- Every item in `docs/legal-verification.md` must be confirmed by the retained
+  advocate before launch.
 
 Plan 2 (Ingestion & Document Processing) begins from a green Plan 1 and adds:
 upload with ClamAV scanning, R2 storage with per-case envelope encryption, PyMuPDF
