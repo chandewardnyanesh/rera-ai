@@ -134,6 +134,8 @@ def load_corpus_file(path: Path) -> list[CorpusNode]:
 
 
 def load_corpus_dir(directory: Path) -> list[CorpusNode]:
+    if not directory.is_dir():
+        raise CorpusValidationError(f"{directory}: not a directory")
     paths = sorted(
         {p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in (".yaml", ".yml")},
         key=lambda p: p.name,
