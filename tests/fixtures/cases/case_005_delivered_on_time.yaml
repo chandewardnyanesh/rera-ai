@@ -1,0 +1,26 @@
+name: "Possession delivered exactly on the effective due date"
+description: >-
+  Promised 2021-06-30 with no grace period; possession handed over on
+  2021-06-30 itself. The due date counts as on time, so there is no s.18
+  claim and no interest is asserted. Locks the inclusive boundary.
+inputs:
+  promised_date: 2021-06-30
+  grace_period_months: 0
+  possession_given_on: 2021-06-30
+  as_of: 2021-12-01
+  spread: "0.02"
+  rates:
+    - effective_from: 2020-01-01
+      mclr: "0.1000"
+  tranches:
+    - paid_on: 2021-01-01
+      amount: "1000000"
+expected:
+  delay_status: delivered_on_time
+  has_claim: false
+  effective_due_date: 2021-06-30
+  delay_days: 0
+  measured_to: 2021-06-30
+  total_principal: "1000000"
+  withdrawal_interest: null
+  delay_interest: null

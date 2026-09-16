@@ -1,0 +1,34 @@
+name: "Three MCLR changes inside one accrual window"
+description: >-
+  Rs 10,00,000 paid 2020-01-01. Possession due 2020-12-31, still not given as
+  of 2022-01-01: 366 days late. MCLR steps 9% -> 10% -> 11% -> 12%, so the
+  effective rate goes 11% -> 12% -> 13% -> 14%. Withdrawal interest spans all
+  four rate periods (182 + 184 + 181 + 184 = 731 days); delay interest starts
+  at the due date and spans the last three (1 + 181 + 184 = 366 days).
+inputs:
+  promised_date: 2020-12-31
+  grace_period_months: 0
+  possession_given_on: null
+  as_of: 2022-01-01
+  spread: "0.02"
+  rates:
+    - effective_from: 2020-01-01
+      mclr: "0.0900"
+    - effective_from: 2020-07-01
+      mclr: "0.1000"
+    - effective_from: 2021-01-01
+      mclr: "0.1100"
+    - effective_from: 2021-07-01
+      mclr: "0.1200"
+  tranches:
+    - paid_on: 2020-01-01
+      amount: "1000000"
+expected:
+  delay_status: delayed
+  has_claim: true
+  effective_due_date: 2020-12-31
+  delay_days: 366
+  measured_to: 2022-01-01
+  total_principal: "1000000"
+  withdrawal_interest: "250383.56"
+  delay_interest: "135369.86"

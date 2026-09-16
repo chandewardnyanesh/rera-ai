@@ -1,0 +1,30 @@
+name: "Tranche paid after the due date, possession delivered late"
+description: >-
+  Rs 8,00,000 paid 2020-06-01 and Rs 2,00,000 paid 2021-06-01 — the second
+  after possession fell due on 2020-12-31. Handed over 2021-12-31, 365 days
+  late; interest is measured to the handover date. Under the stay remedy the
+  first tranche accrues from the due date and the second from its own later
+  payment date, which is what max(paid_on, accrue_from) is for.
+inputs:
+  promised_date: 2020-12-31
+  grace_period_months: 0
+  possession_given_on: 2021-12-31
+  as_of: 2022-06-01
+  spread: "0.02"
+  rates:
+    - effective_from: 2020-01-01
+      mclr: "0.1000"
+  tranches:
+    - paid_on: 2020-06-01
+      amount: "800000"
+    - paid_on: 2021-06-01
+      amount: "200000"
+expected:
+  delay_status: delivered_late
+  has_claim: true
+  effective_due_date: 2020-12-31
+  delay_days: 365
+  measured_to: 2021-12-31
+  total_principal: "1000000"
+  withdrawal_interest: "166027.40"
+  delay_interest: "110005.48"
