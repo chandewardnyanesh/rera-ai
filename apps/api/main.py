@@ -96,7 +96,7 @@ def triage(request: TriageRequest) -> TriageResponse:
     result = run_triage(
         TriageInput(**request.model_dump()),
         rates=_RATES,
-        spread=Decimal(settings.interest_spread_over_mclr),
+        spread=settings.interest_spread_over_mclr,
     )
     return TriageResponse(
         is_delayed=result.is_delayed,
