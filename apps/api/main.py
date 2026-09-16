@@ -71,9 +71,10 @@ class TriageResponse(BaseModel):
 
 @app.exception_handler(ValueError)
 async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
-    logger.warning(
-        "rejected by domain validation: %s %s: %s", request.method, request.url.path, exc
-    )
+    # Log the route template, not the concrete path, so identifiers such as
+    # case ids in the URL never reach the logs.
+    route = getattr(request.scope.get("route"), "path", "<unmatched route>")
+    logger.warning("rejected by domain validation: %s %s: %s", request.method, route, exc)
     return JSONResponse(status_code=422, content={"detail": GENERIC_UNPROCESSABLE})
 
 

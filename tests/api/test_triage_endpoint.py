@@ -139,3 +139,4 @@ def test_domain_errors_are_logged_not_echoed(
     assert response.json() == {"detail": GENERIC_UNPROCESSABLE}
     assert "duplicate" not in response.text
     assert "duplicate" in caplog.text
+    assert "POST /v1/triage" in caplog.text
