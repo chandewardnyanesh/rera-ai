@@ -35,3 +35,65 @@ def test_triage_endpoint_returns_both_remedies() -> None:
 def test_triage_endpoint_rejects_a_bad_request() -> None:
     response = client.post("/v1/triage", json={**REQUEST, "grace_period_months": -1})
     assert response.status_code == 422
+
+
+def test_possession_after_as_of_is_rejected() -> None:
+    response = client.post(
+        "/v1/triage",
+        json={**REQUEST, "possession_given_on": "2022-06-01", "as_of": "2022-01-01"},
+    )
+    assert response.status_code == 422
+
+
+def test_sub_paisa_total_paid_is_rejected() -> None:
+    response = client.post("/v1/triage", json={**REQUEST, "total_paid": "1000.005"})
+    assert response.status_code == 422
+
+
+def test_whole_paisa_total_paid_is_accepted() -> None:
+    response = client.post("/v1/triage", json={**REQUEST, "total_paid": "1000000.50"})
+    assert response.status_code == 200
+
+
+def test_implausibly_large_total_paid_is_rejected() -> None:
+    response = client.post("/v1/triage", json={**REQUEST, "total_paid": "1e30"})
+    assert response.status_code == 422
+
+
+def test_payment_before_known_rate_history_is_rejected() -> None:
+    response = client.post(
+        "/v1/triage",
+        json={**REQUEST, "first_payment_on": "2019-01-01", "as_of": "2022-01-01"},
+    )
+    assert response.status_code == 422
+    assert "MCLR" in response.json()["detail"]
+
+
+def test_future_as_of_is_rejected() -> None:
+    response = client.post("/v1/triage", json={**REQUEST, "as_of": "2099-01-01"})
+    assert response.status_code == 422
+
+
+def test_first_payment_after_as_of_is_rejected() -> None:
+    response = client.post(
+        "/v1/triage",
+        json={**REQUEST, "first_payment_on": "2022-06-01", "as_of": "2022-01-01"},
+    )
+    assert response.status_code == 422
+
+
+def test_no_user_input_produces_a_500() -> None:
+    bad_payloads = [
+        {**REQUEST, "possession_given_on": "2022-06-01", "as_of": "2022-01-01"},
+        {**REQUEST, "total_paid": "1000.005"},
+        {**REQUEST, "total_paid": "1e30"},
+        {**REQUEST, "first_payment_on": "2019-01-01", "as_of": "2022-01-01"},
+        {**REQUEST, "as_of": "2099-01-01"},
+        {**REQUEST, "first_payment_on": "2022-06-01", "as_of": "2022-01-01"},
+        {**REQUEST, "grace_period_months": 121},
+        {**REQUEST, "total_paid": "0"},
+        {**REQUEST, "promised_date": "not-a-date"},
+    ]
+    for payload in bad_payloads:
+        response = client.post("/v1/triage", json=payload)
+        assert response.status_code < 500, (payload, response.status_code, response.text)
