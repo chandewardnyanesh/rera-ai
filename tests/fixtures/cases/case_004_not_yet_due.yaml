@@ -1,0 +1,25 @@
+name: "Possession not yet due"
+description: >-
+  Payments made, but the promised date plus grace has not arrived. No s.18 claim,
+  so no interest figures are asserted.
+inputs:
+  promised_date: 2030-01-01
+  grace_period_months: 6
+  possession_given_on: null
+  as_of: 2026-01-01
+  spread: "0.02"
+  rates:
+    - effective_from: 2020-01-01
+      mclr: "0.1000"
+  tranches:
+    - paid_on: 2021-01-01
+      amount: "1000000"
+expected:
+  delay_status: not_yet_due
+  has_claim: false
+  effective_due_date: 2030-07-01
+  delay_days: 0
+  measured_to: 2026-01-01
+  total_principal: "1000000"
+  withdrawal_interest: null
+  delay_interest: null

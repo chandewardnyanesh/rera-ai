@@ -1,0 +1,26 @@
+name: "Possession delivered late, single rate"
+description: >-
+  Rs 20,00,000 paid on 2019-01-01. Possession promised 2019-12-31, no grace.
+  Handed over 2020-12-31 — 366 days late (2020 is a leap year). Interest is
+  measured to the handover date, not to the later assessment date.
+inputs:
+  promised_date: 2019-12-31
+  grace_period_months: 0
+  possession_given_on: 2020-12-31
+  as_of: 2021-06-01
+  spread: "0.02"
+  rates:
+    - effective_from: 2019-01-01
+      mclr: "0.0900"
+  tranches:
+    - paid_on: 2019-01-01
+      amount: "2000000"
+expected:
+  delay_status: delivered_late
+  has_claim: true
+  effective_due_date: 2019-12-31
+  delay_days: 366
+  measured_to: 2020-12-31
+  total_principal: "2000000"
+  withdrawal_interest: "440000.00"
+  delay_interest: "220602.74"

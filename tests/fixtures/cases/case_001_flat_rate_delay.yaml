@@ -1,0 +1,27 @@
+name: "Flat rate, single tranche, possession still not given"
+description: >-
+  Rs 10,00,000 paid on 2021-01-01. Possession promised 2020-12-31 with a 6 month
+  grace period, so due 2021-06-30. No possession as of 2022-01-01: 185 days late.
+  Withdrawal interest runs 365 days from payment; delay interest runs 185 days
+  from the due date.
+inputs:
+  promised_date: 2020-12-31
+  grace_period_months: 6
+  possession_given_on: null
+  as_of: 2022-01-01
+  spread: "0.02"
+  rates:
+    - effective_from: 2020-01-01
+      mclr: "0.1000"
+  tranches:
+    - paid_on: 2021-01-01
+      amount: "1000000"
+expected:
+  delay_status: delayed
+  has_claim: true
+  effective_due_date: 2021-06-30
+  delay_days: 185
+  measured_to: 2022-01-01
+  total_principal: "1000000"
+  withdrawal_interest: "120000.00"
+  delay_interest: "60821.92"

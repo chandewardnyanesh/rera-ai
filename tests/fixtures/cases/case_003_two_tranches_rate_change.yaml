@@ -1,0 +1,32 @@
+name: "Two tranches spanning an MCLR change"
+description: >-
+  Rs 5,00,000 paid 2021-01-01 and Rs 3,00,000 paid 2021-10-01. Possession due
+  2021-03-31, none given as of 2022-01-01: 276 days late. MCLR rises from 10% to
+  11% on 2021-07-01, so the effective rate goes 12% -> 13%. The second tranche was
+  paid after the due date, so it accrues from its own payment date under both
+  remedies.
+inputs:
+  promised_date: 2021-03-31
+  grace_period_months: 0
+  possession_given_on: null
+  as_of: 2022-01-01
+  spread: "0.02"
+  rates:
+    - effective_from: 2020-01-01
+      mclr: "0.1000"
+    - effective_from: 2021-07-01
+      mclr: "0.1100"
+  tranches:
+    - paid_on: 2021-01-01
+      amount: "500000"
+    - paid_on: 2021-10-01
+      amount: "300000"
+expected:
+  delay_status: delayed
+  has_claim: true
+  effective_due_date: 2021-03-31
+  delay_days: 276
+  measured_to: 2022-01-01
+  total_principal: "800000"
+  withdrawal_interest: "72350.68"
+  delay_interest: "57720.55"
