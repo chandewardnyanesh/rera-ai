@@ -9,7 +9,12 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from packages.core.db import SessionFactory
-from packages.core.relief.rates_store import RateImportError, import_rates, read_rates_csv
+from packages.core.relief.rates_store import (
+    RateImportError,
+    import_rates,
+    load_rate_changes,
+    read_rates_csv,
+)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -36,12 +41,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"{summary.inserted} inserted, {summary.unchanged} unchanged, "
             f"{summary.corrected} corrected"
         )
+        history = load_rate_changes(session)
+        if history:
+            coverage = (
+                f"history covers {history[0].effective_from} to "
+                f"{history[-1].effective_from} ({len(history)} rates)"
+            )
+        else:
+            coverage = "history is empty"
         if args.dry_run:
             session.rollback()
             print(f"valid: {counts} (dry run, nothing written)")
         else:
             session.commit()
             print(counts)
+        for correction in summary.corrections:
+            print(f"  corrected {correction}")
+        print(coverage)
         return 0
     except RateImportError as err:
         session.rollback()

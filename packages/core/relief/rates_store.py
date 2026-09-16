@@ -25,6 +25,7 @@ class ImportSummary:
     inserted: int
     unchanged: int
     corrected: int
+    corrections: tuple[str, ...] = ()
 
 
 def load_rate_changes(session: Session) -> list[RateChange]:
@@ -38,7 +39,7 @@ def read_rates_csv(path: Path) -> list[RateRow]:
     rows: list[RateRow] = []
     problems: list[str] = []
     try:
-        handle_cm = path.open(newline="", encoding="utf-8")
+        handle_cm = path.open(newline="", encoding="utf-8-sig")
     except OSError as err:
         raise RateImportError(f"{path}: {err}") from err
     with handle_cm as handle:
@@ -50,10 +51,20 @@ def read_rates_csv(path: Path) -> list[RateRow]:
                 effective_from = date.fromisoformat((raw["effective_from"] or "").strip())
                 rate = Decimal((raw["annual_rate"] or "").strip())
             except (ValueError, InvalidOperation):
-                problems.append(f"line {line_no}: unparseable date or rate")
+                problems.append(
+                    f"line {line_no}: unparseable date or rate "
+                    "(dates must be YYYY-MM-DD, rates a fraction like 0.0815)"
+                )
                 continue
             if not rate.is_finite():
                 problems.append(f"line {line_no}: rate must be a finite number")
+                continue
+            try:
+                excess_precision = rate != rate.quantize(Decimal("0.0001"))
+            except InvalidOperation:
+                excess_precision = True
+            if excess_precision:
+                problems.append(f"line {line_no}: rate {rate} has more than 4 decimal places")
                 continue
             source = (raw["source"] or "").strip()
             if not source:
@@ -80,28 +91,56 @@ def import_rates(
     Nothing is written if any conflict is refused. Flushes; the caller commits.
     """
     existing = {r.effective_from: r for r in session.scalars(select(MclrRate)).all()}
-    conflicts = [
-        f"{d}: stored {existing[d].annual_rate}, file says {rate}"
-        for d, rate, _ in rows
-        if d in existing and existing[d].annual_rate != rate
-    ]
+
+    def diffs(d: date, rate: Decimal, source: str) -> tuple[bool, bool]:
+        stored = existing[d]
+        return stored.annual_rate != rate, stored.source != source
+
+    conflicts = []
+    for d, rate, source in rows:
+        if d not in existing:
+            continue
+        rate_differs, source_differs = diffs(d, rate, source)
+        if not rate_differs and not source_differs:
+            continue
+        stored = existing[d]
+        parts = []
+        if rate_differs:
+            parts.append(f"stored {stored.annual_rate}, file says {rate}")
+        if source_differs:
+            parts.append(f"stored source {stored.source!r}, file says {source!r}")
+        conflicts.append(f"{d}: " + "; ".join(parts))
     if conflicts and not allow_correction:
         raise RateImportError(
             "refusing to overwrite stored rates without --allow-correction: " + "; ".join(conflicts)
         )
 
     inserted = unchanged = corrected = 0
+    corrections: list[str] = []
     for d, rate, source in rows:
         row = existing.get(d)
         if row is None:
             session.add(MclrRate(effective_from=d, annual_rate=rate, source=source))
             inserted += 1
-        elif row.annual_rate == rate:
+            continue
+        rate_differs, source_differs = diffs(d, rate, source)
+        if not rate_differs and not source_differs:
             unchanged += 1
-        else:
-            row.annual_rate = rate
-            row.source = source
-            row.recorded_at = utcnow()
-            corrected += 1
+            continue
+        parts = []
+        if rate_differs:
+            parts.append(f"rate {row.annual_rate} -> {rate}")
+        if source_differs:
+            parts.append(f"source {row.source!r} -> {source!r}")
+        corrections.append(f"{d}: " + "; ".join(parts))
+        row.annual_rate = rate
+        row.source = source
+        row.recorded_at = utcnow()
+        corrected += 1
     session.flush()
-    return ImportSummary(inserted=inserted, unchanged=unchanged, corrected=corrected)
+    return ImportSummary(
+        inserted=inserted,
+        unchanged=unchanged,
+        corrected=corrected,
+        corrections=tuple(corrections),
+    )
