@@ -1,11 +1,13 @@
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Annotated
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
+from apps.api.deps import get_rate_changes
 from packages.core.relief.interest import MAX_TRANCHE_AMOUNT
 from packages.core.relief.rate_periods import RateChange
 from packages.core.settings import settings
@@ -19,16 +21,6 @@ def today_ist() -> date:
 
 
 app = FastAPI(title="RERA AI API")
-
-# Seeded MCLR history. Plan 2 replaces this with the mclr_rates table.
-_RATES = [RateChange(effective_from=date(2020, 1, 1), mclr=Decimal("0.1000"))]
-
-# The earliest date we have any SBI MCLR rate for. Requests referencing a
-# first payment before this date cannot be assessed without inventing a
-# rate, so the route rejects them explicitly (see `triage` below). This
-# whole check disappears once Plan 2 loads real MCLR history into a
-# `mclr_rates` table spanning further back.
-EARLIEST_KNOWN_RATE_DATE = _RATES[0].effective_from
 
 
 class TriageRequest(BaseModel):
@@ -81,13 +73,22 @@ def health() -> dict[str, str]:
 
 
 @app.post("/v1/triage", response_model=TriageResponse)
-def triage(request: TriageRequest) -> TriageResponse:
-    if request.first_payment_on < EARLIEST_KNOWN_RATE_DATE:
+def triage(
+    request: TriageRequest,
+    rates: Annotated[list[RateChange], Depends(get_rate_changes)],
+) -> TriageResponse:
+    if not rates:
+        raise HTTPException(
+            status_code=503,
+            detail="Interest rate history has not been loaded yet. Please try again later.",
+        )
+    earliest = min(rate.effective_from for rate in rates)
+    if request.first_payment_on < earliest:
         raise HTTPException(
             status_code=422,
             detail=(
                 "We do not yet have SBI MCLR history before "
-                f"{EARLIEST_KNOWN_RATE_DATE.isoformat()}, so we cannot estimate interest "
+                f"{earliest.isoformat()}, so we cannot estimate interest "
                 f"for a payment made on {request.first_payment_on.isoformat()}. Your case "
                 "may still be valid — please contact us."
             ),
@@ -95,7 +96,7 @@ def triage(request: TriageRequest) -> TriageResponse:
 
     result = run_triage(
         TriageInput(**request.model_dump()),
-        rates=_RATES,
+        rates=rates,
         spread=settings.interest_spread_over_mclr,
     )
     return TriageResponse(
