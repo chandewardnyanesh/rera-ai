@@ -2,7 +2,7 @@
 
 Revision ID: 0003
 Revises: 0002
-Create Date: 2026-09-16 15:11:52.936481
+Create Date: 2026-09-16 15:16:17.891625
 
 """
 
@@ -38,7 +38,10 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id", name=op.f("pk_otp_challenges")),
     )
     op.create_index(
-        op.f("ix_otp_challenges_destination"), "otp_challenges", ["destination"], unique=False
+        "ix_otp_challenges_destination_created_at",
+        "otp_challenges",
+        ["destination", "created_at"],
+        unique=False,
     )
     op.create_table(
         "users",
@@ -51,6 +54,10 @@ def upgrade() -> None:
             server_default=sa.text("now()"),
             nullable=False,
         ),
+        sa.CheckConstraint(
+            "phone_e164 ~ '^\\+91[6-9][0-9]{9}$'", name=op.f("ck_users_phone_is_indian_e164")
+        ),
+        sa.CheckConstraint("email = lower(email)", name=op.f("ck_users_email_is_lowercase")),
         sa.CheckConstraint(
             "phone_e164 IS NOT NULL OR email IS NOT NULL", name=op.f("ck_users_has_contact")
         ),
@@ -85,6 +92,6 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_auth_sessions_user_id"), table_name="auth_sessions")
     op.drop_table("auth_sessions")
     op.drop_table("users")
-    op.drop_index(op.f("ix_otp_challenges_destination"), table_name="otp_challenges")
+    op.drop_index("ix_otp_challenges_destination_created_at", table_name="otp_challenges")
     op.drop_table("otp_challenges")
     # ### end Alembic commands ###

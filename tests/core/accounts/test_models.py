@@ -11,7 +11,7 @@ NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def _phone() -> str:
-    return "+919" + f"{uuid.uuid4().int % 10**9:09d}"
+    return f"+91{uuid.uuid4().int % 4 + 6}{uuid.uuid4().int % 10**9:09d}"
 
 
 def test_user_with_a_phone_is_stored(db_session: Session) -> None:
@@ -50,6 +50,27 @@ def test_challenge_channel_is_constrained(db_session: Session) -> None:
     )
     with pytest.raises(IntegrityError, match="known_channel"):
         db_session.flush()
+
+
+def test_email_must_be_lowercase(db_session: Session) -> None:
+    db_session.add(User(id=uuid.uuid4(), email="Buyer@Example.com"))
+    with pytest.raises(IntegrityError, match="email_is_lowercase"):
+        db_session.flush()
+
+
+@pytest.mark.parametrize(
+    "phone",
+    ["9820012345", "+1415555010", "+915820012345", "+91982001234"],
+)
+def test_phone_must_be_indian_e164(db_session: Session, phone: str) -> None:
+    db_session.add(User(id=uuid.uuid4(), phone_e164=phone))
+    with pytest.raises(IntegrityError, match="phone_is_indian_e164"):
+        db_session.flush()
+
+
+def test_valid_indian_phone_is_accepted(db_session: Session) -> None:
+    db_session.add(User(id=uuid.uuid4(), phone_e164="+919820012345"))
+    db_session.flush()
 
 
 def test_session_token_hash_is_unique(db_session: Session) -> None:

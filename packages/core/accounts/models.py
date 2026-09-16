@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String, Uuid, func
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from packages.core.db import Base
@@ -15,6 +15,8 @@ class User(Base):
     __tablename__ = "users"
     __table_args__ = (
         CheckConstraint("phone_e164 IS NOT NULL OR email IS NOT NULL", name="has_contact"),
+        CheckConstraint("email = lower(email)", name="email_is_lowercase"),
+        CheckConstraint(r"phone_e164 ~ '^\+91[6-9][0-9]{9}$'", name="phone_is_indian_e164"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
@@ -33,11 +35,12 @@ class OtpChallenge(Base):
             name="known_channel",
         ),
         CheckConstraint("attempts >= 0", name="non_negative_attempts"),
+        Index("ix_otp_challenges_destination_created_at", "destination", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     channel: Mapped[str] = mapped_column(String(8))
-    destination: Mapped[str] = mapped_column(String(254), index=True)
+    destination: Mapped[str] = mapped_column(String(254))
     code_hash: Mapped[str] = mapped_column(String(64))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
