@@ -1,0 +1,37 @@
+from fastapi.testclient import TestClient
+
+from apps.api.main import app
+
+client = TestClient(app)
+
+REQUEST = {
+    "rera_no": "P51700000001",
+    "promised_date": "2020-12-31",
+    "grace_period_months": 6,
+    "possession_given_on": None,
+    "total_paid": "1000000",
+    "first_payment_on": "2021-01-01",
+    "as_of": "2022-01-01",
+}
+
+
+def test_triage_endpoint_returns_both_remedies() -> None:
+    response = client.post("/v1/triage", json=REQUEST)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["is_delayed"] is True
+    assert body["delay_days"] == 185
+    assert body["effective_due_date"] == "2021-06-30"
+
+    remedies = {r["remedy"]: r for r in body["remedies"]}
+    assert remedies["withdraw"]["interest"] == "120000.00"
+    assert remedies["withdraw"]["amount_claimable"] == "1120000.00"
+    assert remedies["stay"]["interest"] == "60821.92"
+
+    assert body["disclaimer"].startswith("This is not legal advice")
+    assert "first payment" in body["estimate_basis"]
+
+
+def test_triage_endpoint_rejects_a_bad_request() -> None:
+    response = client.post("/v1/triage", json={**REQUEST, "grace_period_months": -1})
+    assert response.status_code == 422
