@@ -191,3 +191,94 @@ def test_delay_result_is_immutable() -> None:
     )
     with pytest.raises(dataclasses.FrozenInstanceError):
         result.delay_days = 999  # type: ignore[misc]
+
+
+def test_possession_after_as_of_is_rejected() -> None:
+    with pytest.raises(ValueError, match="possession_given_on is after as_of"):
+        compute_delay(
+            promised_date=date(2021, 1, 1),
+            grace_period_months=0,
+            possession_given_on=date(2022, 1, 2),
+            as_of=date(2022, 1, 1),
+        )
+
+
+def test_has_claim_is_true_only_when_late() -> None:
+    delayed = compute_delay(
+        promised_date=date(2021, 1, 1),
+        grace_period_months=0,
+        possession_given_on=None,
+        as_of=date(2022, 1, 1),
+    )
+    assert delayed.status is DelayStatus.DELAYED
+    assert delayed.has_claim is True
+
+    delivered_late = compute_delay(
+        promised_date=date(2021, 1, 1),
+        grace_period_months=0,
+        possession_given_on=date(2021, 1, 2),
+        as_of=date(2022, 1, 1),
+    )
+    assert delivered_late.status is DelayStatus.DELIVERED_LATE
+    assert delivered_late.has_claim is True
+
+    not_yet_due = compute_delay(
+        promised_date=date(2021, 1, 1),
+        grace_period_months=0,
+        possession_given_on=None,
+        as_of=date(2021, 1, 1),
+    )
+    assert not_yet_due.status is DelayStatus.NOT_YET_DUE
+    assert not_yet_due.has_claim is False
+
+    delivered_on_time = compute_delay(
+        promised_date=date(2021, 1, 1),
+        grace_period_months=0,
+        possession_given_on=date(2021, 1, 1),
+        as_of=date(2022, 1, 1),
+    )
+    assert delivered_on_time.status is DelayStatus.DELIVERED_ON_TIME
+    assert delivered_on_time.has_claim is False
+
+
+def test_maximum_grace_period_is_accepted() -> None:
+    result = compute_delay(
+        promised_date=date(2021, 1, 1),
+        grace_period_months=120,
+        possession_given_on=None,
+        as_of=date(2022, 1, 1),
+    )
+    assert result.effective_due_date == date(2031, 1, 1)
+
+
+def test_one_day_before_due_date_is_not_yet_due() -> None:
+    result = compute_delay(
+        promised_date=date(2021, 1, 1),
+        grace_period_months=0,
+        possession_given_on=None,
+        as_of=date(2020, 12, 31),
+    )
+    assert result.status is DelayStatus.NOT_YET_DUE
+    assert result.delay_days == 0
+
+
+def test_possession_one_day_before_due_date_is_on_time() -> None:
+    result = compute_delay(
+        promised_date=date(2021, 1, 1),
+        grace_period_months=0,
+        possession_given_on=date(2020, 12, 31),
+        as_of=date(2022, 1, 1),
+    )
+    assert result.status is DelayStatus.DELIVERED_ON_TIME
+    assert result.delay_days == 0
+
+
+def test_delay_days_counts_a_leap_day() -> None:
+    result = compute_delay(
+        promised_date=date(2020, 1, 31),
+        grace_period_months=0,
+        possession_given_on=None,
+        as_of=date(2020, 3, 1),
+    )
+    assert result.status is DelayStatus.DELAYED
+    assert result.delay_days == 30

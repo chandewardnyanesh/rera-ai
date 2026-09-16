@@ -67,6 +67,9 @@ def compute_interest(
     and the exact legal basis for each, is subject to counsel's
     confirmation.
 
+    See `compute_delay` (in `packages/core/relief/delay.py`) for how to
+    obtain `accrue_from` and `until` from a delay computation.
+
     Legal-computation assumptions (confirm with counsel before relying on
     this for a filing):
 

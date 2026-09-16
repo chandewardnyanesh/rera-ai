@@ -22,12 +22,22 @@ class DelayResult:
     delay_days: int
     measured_to: date
 
+    @property
+    def has_claim(self) -> bool:
+        """True when possession is late — the precondition for a s.18 claim."""
+        return self.status in (DelayStatus.DELAYED, DelayStatus.DELIVERED_LATE)
+
 
 def add_months(anchor: date, months: int) -> date:
     """Add calendar months, clamping to the last valid day of the target month.
 
     E.g. 31 August + 6 months lands on the last day of February (28th or
     29th, depending on the leap year), not on an invalid 31 February.
+
+    Each call clamps independently, so repeated application drifts: 31
+    January + 1 month + 1 month (28 Feb, then 28 Mar) is not the same date
+    as 31 January + 2 months (31 March). Callers who want N months from a
+    single anchor must call this once with N, not chain N calls of +1.
     """
     total = anchor.month - 1 + months
     year = anchor.year + total // 12
@@ -44,6 +54,16 @@ def compute_delay(
     as_of: date,
 ) -> DelayResult:
     """Determine whether possession is late, and by how many days.
+
+    Possession, once given, determines the outcome: when
+    `possession_given_on` is provided, delay is measured against that
+    handover date and `as_of` plays no further role in the computation. It
+    is only used, as an assessment date, when possession has not yet been
+    given. Because of this, a handover date later than the assessment date
+    would silently be treated as if `as_of` were irrelevant — so callers
+    must not pass a `possession_given_on` later than `as_of`; doing so is
+    rejected outright (see Raises below) rather than resolved by picking a
+    "correct" earlier of the two.
 
     Legal-computation assumptions (confirm with counsel before relying on
     this for a filing):
@@ -64,6 +84,13 @@ def compute_delay(
 
     These assumptions must be confirmed by counsel before launch.
 
+    Composing with interest: `compute_interest` (in
+    `packages/core/relief/interest.py`) needs `accrue_from` and `until`.
+    For the stay-in-project remedy, pass
+    `accrue_from=result.effective_due_date` and `until=result.measured_to`.
+    For the withdrawal remedy, pass `accrue_from=None` and the same
+    `until=result.measured_to`.
+
     Raises:
         TypeError: if `promised_date` or `as_of` is not exactly a
             `datetime.date`; if `possession_given_on` is not `None` and not
@@ -72,7 +99,8 @@ def compute_delay(
             `isinstance(True, int)` is `True`).
         ValueError: if `grace_period_months` is negative; if
             `grace_period_months` exceeds `MAX_GRACE_PERIOD_MONTHS` (an
-            implausible grace period, likely a data-entry error).
+            implausible grace period, likely a data-entry error); if
+            `possession_given_on` is not `None` and is after `as_of`.
     """
     if type(promised_date) is not date:
         raise TypeError(f"promised_date must be a datetime.date, got {type(promised_date)!r}")
@@ -91,6 +119,8 @@ def compute_delay(
             f"implausible grace period: {grace_period_months} months "
             f"exceeds maximum of {MAX_GRACE_PERIOD_MONTHS}"
         )
+    if possession_given_on is not None and possession_given_on > as_of:
+        raise ValueError("possession_given_on is after as_of")
 
     due = add_months(promised_date, grace_period_months)
 
