@@ -100,11 +100,13 @@ def test_deleting_a_case_deletes_its_documents_and_access_log(db_session: Sessio
     db_session.add(DocumentAccess(document_id=document.id, user_id=user.id, action="upload"))
     db_session.flush()
 
-    db_session.execute(delete(Case).where(Case.id == case.id))
+    # Capture ids first: the ORM objects are expired and their rows deleted below.
+    case_id, document_id = case.id, document.id
+    db_session.execute(delete(Case).where(Case.id == case_id))
     db_session.expire_all()
-    assert db_session.scalar(select(Document).where(Document.id == document.id)) is None
+    assert db_session.scalar(select(Document).where(Document.id == document_id)) is None
     assert (
-        db_session.scalar(select(DocumentAccess).where(DocumentAccess.document_id == document.id))
+        db_session.scalar(select(DocumentAccess).where(DocumentAccess.document_id == document_id))
         is None
     )
 
