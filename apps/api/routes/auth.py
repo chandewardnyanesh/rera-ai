@@ -39,7 +39,7 @@ class OtpRequestResponse(BaseModel):
 
 class OtpVerifyBody(BaseModel):
     challenge_id: uuid.UUID
-    code: str = Field(pattern=r"^\d{6}$")
+    code: str = Field(pattern=r"^[0-9]{6}$")
 
 
 class SessionResponse(BaseModel):

@@ -145,6 +145,19 @@ def test_logout_revokes_the_token(api_session: Session, otp_outbox: RecordingSen
 
 
 def test_me_requires_a_token(api_session: Session) -> None:
-    assert client.get("/v1/auth/me").status_code == 401
-    bad = client.get("/v1/auth/me", headers={"Authorization": "Bearer nope"})
-    assert bad.status_code == 401
+    for response in (
+        client.get("/v1/auth/me"),
+        client.get("/v1/auth/me", headers={"Authorization": "Bearer nope"}),
+        client.post("/v1/auth/logout"),
+    ):
+        assert response.status_code == 401
+        assert response.headers["www-authenticate"] == "Bearer"
+        assert response.json() == {"detail": "Please sign in."}
+
+
+def test_non_ascii_digits_in_the_code_are_rejected(api_session: Session) -> None:
+    response = client.post(
+        "/v1/auth/otp/verify",
+        json={"challenge_id": str(uuid.uuid4()), "code": "\u0967\u0968\u0969\u096a\u096b\u096c"},
+    )
+    assert response.status_code == 422

@@ -1,3 +1,4 @@
+import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -40,8 +41,8 @@ def test_only_a_hash_of_the_token_is_stored(db_session: Session) -> None:
     user = get_or_create_user(db_session, channel="email", destination=_email())
     token = create_session(db_session, user=user, now=NOW)
     stored = db_session.scalars(select(AuthSession).where(AuthSession.user_id == user.id)).one()
+    assert stored.token_hash == hashlib.sha256(token.encode()).hexdigest()
     assert token not in stored.token_hash
-    assert len(stored.token_hash) == 64
 
 
 def test_unknown_expired_and_revoked_tokens_do_not_resolve(db_session: Session) -> None:
