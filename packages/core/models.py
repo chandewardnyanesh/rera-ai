@@ -6,4 +6,5 @@ add one import line here — `alembic check` in CI fails if you forget.
 
 from packages.core.accounts import models as accounts_models  # noqa: F401
 from packages.core.corpus import models as corpus_models  # noqa: F401
+from packages.core.intake import models as intake_models  # noqa: F401
 from packages.core.relief import models as relief_models  # noqa: F401
