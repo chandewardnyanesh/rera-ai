@@ -113,6 +113,15 @@ def test_production_requires_a_real_storage_endpoint() -> None:
         )
 
 
+def test_dev_master_key_is_refused_with_a_remote_object_store() -> None:
+    with pytest.raises(ValidationError, match="local object store"):
+        Settings(s3_endpoint_url="https://acct.r2.cloudflarestorage.com")
+
+
+def test_dev_master_key_is_allowed_with_the_compose_object_store() -> None:
+    assert Settings(s3_endpoint_url="http://s3:8333").s3_endpoint_url == "http://s3:8333"
+
+
 def test_configuration_errors_do_not_echo_secrets() -> None:
     env = os.environ.copy()
     env["ENVIRONMENT"] = "production"

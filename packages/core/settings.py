@@ -66,14 +66,27 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _production_guard(self) -> "Settings":
+        # Runs first, in every environment (not just production): the
+        # development/constant master key must never be paired with a real
+        # object store, whether that happens in a dev deployment pointed at
+        # a real bucket by mistake or in production. The production-only
+        # checks below are unchanged in order and message.
+        key = self.master_key()
+        is_dev_or_constant_key = key == base64.b64decode(DEV_MASTER_KEY_B64) or len(set(key)) == 1
+        if is_dev_or_constant_key:
+            endpoint_host = urlsplit(self.s3_endpoint_url or "").hostname
+            if endpoint_host not in ("localhost", "127.0.0.1", "s3"):
+                raise ValueError(
+                    "the development master key may only be used with a local object store"
+                )
+
         if self.environment != "production":
             return self
         if self.otp_secret.get_secret_value() == DEV_OTP_SECRET:
             raise ValueError("production must not use the development OTP secret")
         if len(self.otp_secret.get_secret_value()) < 32:
             raise ValueError("production OTP secret must be at least 32 characters")
-        key = self.master_key()
-        if key == base64.b64decode(DEV_MASTER_KEY_B64) or len(set(key)) == 1:
+        if is_dev_or_constant_key:
             raise ValueError("production must not use the development master key")
         endpoint_host = urlsplit(self.s3_endpoint_url or "").hostname
         if self.s3_endpoint_url is None or endpoint_host in ("localhost", "127.0.0.1"):
