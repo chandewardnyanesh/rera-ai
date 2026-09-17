@@ -1,6 +1,7 @@
 from typing import Any, Protocol
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from packages.core.settings import Settings
@@ -35,6 +36,18 @@ class InMemoryBlobStore:
         self.blobs.pop(key, None)
 
 
+# Explicit client behaviour: bounded waits so a hung store cannot pin an upload
+# worker, bounded retries, and checksums only where the operation requires them
+# (some S3-compatible stores reject botocore's newer default checksum headers).
+S3_CLIENT_CONFIG = Config(
+    connect_timeout=5,
+    read_timeout=60,
+    retries={"total_max_attempts": 3, "mode": "standard"},
+    request_checksum_calculation="when_required",
+    response_checksum_validation="when_required",
+)
+
+
 class S3BlobStore:
     """Any S3-compatible store: Cloudflare R2 in production, SeaweedFS locally."""
 
@@ -50,6 +63,7 @@ class S3BlobStore:
             aws_access_key_id=settings.s3_access_key_id.get_secret_value(),
             aws_secret_access_key=settings.s3_secret_access_key.get_secret_value(),
             region_name=settings.s3_region,
+            config=S3_CLIENT_CONFIG,
         )
         return cls(bucket=settings.s3_bucket, client=client)
 

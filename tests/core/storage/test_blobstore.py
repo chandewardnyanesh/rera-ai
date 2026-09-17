@@ -62,3 +62,24 @@ def test_ensure_bucket_creates_it_once() -> None:
         store.ensure_bucket()
         store.put("k", b"v")
         assert store.get("k") == b"v"
+
+
+def test_client_from_settings_has_bounded_timeouts_and_retries() -> None:
+    from packages.core.settings import Settings
+
+    store = S3BlobStore.from_settings(Settings())
+    config = store._client.meta.config
+    assert config.connect_timeout == 5
+    assert config.read_timeout == 60
+    assert config.retries["total_max_attempts"] == 3
+    assert config.request_checksum_calculation == "when_required"
+
+
+def test_ensure_bucket_cli_refuses_production(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from packages.core.storage import cli
+
+    monkeypatch.setattr(cli.settings, "environment", "production")
+    assert cli.main(["ensure-bucket"]) == 1
+    assert "local development" in capsys.readouterr().err
