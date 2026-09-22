@@ -34,6 +34,8 @@ Requires Docker (Colima or Docker Desktop) and Python 3.12.
 
 ```bash
 python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+# First run: ClamAV downloads its signature database, which can take several
+# minutes; the api container waits for ClamAV to be healthy.
 docker compose -f infra/docker-compose.yml up -d db redis s3 clamav
 .venv/bin/alembic upgrade head
 .venv/bin/python -m packages.core.corpus.cli corpus-data
