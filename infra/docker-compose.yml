@@ -5,7 +5,7 @@ services:
       POSTGRES_USER: rera
       POSTGRES_PASSWORD: rera
       POSTGRES_DB: rera
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:5432:5432"]
     volumes: ["pgdata:/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U rera"]
@@ -14,11 +14,47 @@ services:
 
   redis:
     image: redis:7-alpine
-    ports: ["6379:6379"]
+    ports: ["127.0.0.1:6379:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       retries: 10
+
+  s3:
+    # Local stand-in for Cloudflare R2. Pin a version tag before production use.
+    image: chrislusf/seaweedfs:latest
+    command: server -s3 -dir=/data -ip.bind=0.0.0.0
+    ports: ["127.0.0.1:8333:8333"]
+    volumes: ["s3data:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8333/healthz || exit 1"]
+      interval: 5s
+      retries: 20
+
+  clamav:
+    # The :stable tag has no ARM64 build; :stable-debian does. Uses ~1 GB RAM.
+    image: clamav/clamav:stable-debian
+    ports: ["127.0.0.1:3310:3310"]
+    volumes: ["clamdb:/var/lib/clamav"]
+    environment:
+      # The image's /init entrypoint rewrites clamd.conf from CLAMD_CONF_*
+      # env vars at start. StreamMaxLength must be >= the app's upload cap
+      # (26 MB via Caddy) or legitimate large uploads are refused as too big.
+      CLAMD_CONF_StreamMaxLength: "30M"
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 15s
+      retries: 20
+      start_period: 300s
+
+  caddy:
+    # First line of defence against oversized uploads: rejects a body over
+    # the limit before it ever reaches the app.
+    image: caddy:2-alpine
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro"]
+    ports: ["127.0.0.1:8080:80"]
+    depends_on:
+      - api
 
   api:
     build:
@@ -27,10 +63,19 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://rera:rera@db:5432/rera
       REDIS_URL: redis://redis:6379/0
-    ports: ["8000:8000"]
+      S3_ENDPOINT_URL: http://s3:8333
+      CLAMD_HOST: clamav
+    ports: ["127.0.0.1:8000:8000"]
+    # FastAPI/Starlette spool uploaded file parts to disk. tmpfs keeps that
+    # plaintext evidence off persistent disk and caps how much space it can use.
+    tmpfs: ["/tmp:size=512m"]
     depends_on:
       db: {condition: service_healthy}
       redis: {condition: service_healthy}
+      s3: {condition: service_healthy}
+      clamav: {condition: service_healthy}
 
 volumes:
   pgdata:
+  s3data:
+  clamdb:
