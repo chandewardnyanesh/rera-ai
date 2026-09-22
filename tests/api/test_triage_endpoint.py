@@ -1,6 +1,15 @@
-from fastapi.testclient import TestClient
+import logging
+from datetime import date
+from decimal import Decimal
 
-from apps.api.main import app
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
+from apps.api.deps import get_rate_changes
+from apps.api.main import GENERIC_UNPROCESSABLE, app
+from packages.core.relief.models import MclrRate
+from packages.core.relief.rate_periods import RateChange
 
 client = TestClient(app)
 
@@ -97,3 +106,37 @@ def test_no_user_input_produces_a_500() -> None:
     for payload in bad_payloads:
         response = client.post("/v1/triage", json=payload)
         assert response.status_code < 500, (payload, response.status_code, response.text)
+
+
+def test_missing_rate_history_returns_503(seeded_rates: list[RateChange]) -> None:
+    seeded_rates.clear()
+    response = client.post("/v1/triage", json=REQUEST)
+    assert response.status_code == 503
+    assert "rate history" in response.json()["detail"]
+
+
+def test_earliest_rate_comes_from_the_loaded_history(seeded_rates: list[RateChange]) -> None:
+    seeded_rates.insert(0, RateChange(effective_from=date(2018, 1, 1), mclr=Decimal("0.0900")))
+    response = client.post("/v1/triage", json={**REQUEST, "first_payment_on": "2019-01-01"})
+    assert response.status_code == 200
+
+
+def test_rate_history_is_read_from_the_database(db_session: Session) -> None:
+    db_session.add(
+        MclrRate(effective_from=date(1996, 1, 1), annual_rate=Decimal("0.0900"), source="t")
+    )
+    db_session.flush()
+    assert RateChange(date(1996, 1, 1), Decimal("0.0900")) in get_rate_changes(db_session)
+
+
+def test_domain_errors_are_logged_not_echoed(
+    seeded_rates: list[RateChange], caplog: pytest.LogCaptureFixture
+) -> None:
+    seeded_rates.append(seeded_rates[0])  # duplicate date: the interest engine refuses it
+    with caplog.at_level(logging.WARNING, logger="rera.api"):
+        response = client.post("/v1/triage", json=REQUEST)
+    assert response.status_code == 422
+    assert response.json() == {"detail": GENERIC_UNPROCESSABLE}
+    assert "duplicate" not in response.text
+    assert "duplicate" in caplog.text
+    assert "POST /v1/triage" in caplog.text

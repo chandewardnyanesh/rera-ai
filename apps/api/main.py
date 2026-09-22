@@ -1,11 +1,17 @@
+import logging
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Annotated
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
+from apps.api.deps import get_rate_changes
+from apps.api.routes.auth import router as auth_router
+from apps.api.routes.cases import router as cases_router
+from apps.api.upload_limits import UploadBodyLimit
 from packages.core.relief.interest import MAX_TRANCHE_AMOUNT
 from packages.core.relief.rate_periods import RateChange
 from packages.core.settings import settings
@@ -13,22 +19,26 @@ from packages.core.triage import TriageInput, run_triage
 
 IST = ZoneInfo("Asia/Kolkata")
 
+logger = logging.getLogger("rera.api")
+
+GENERIC_UNPROCESSABLE = (
+    "We could not process these details. Please check the dates and amounts you entered."
+)
+
 
 def today_ist() -> date:
     return datetime.now(tz=IST).date()
 
 
+# Multipart framing (boundaries, part headers) on top of the largest file allowed.
+MULTIPART_OVERHEAD_BYTES = 64 * 1024
+
 app = FastAPI(title="RERA AI API")
-
-# Seeded MCLR history. Plan 2 replaces this with the mclr_rates table.
-_RATES = [RateChange(effective_from=date(2020, 1, 1), mclr=Decimal("0.1000"))]
-
-# The earliest date we have any SBI MCLR rate for. Requests referencing a
-# first payment before this date cannot be assessed without inventing a
-# rate, so the route rejects them explicitly (see `triage` below). This
-# whole check disappears once Plan 2 loads real MCLR history into a
-# `mclr_rates` table spanning further back.
-EARLIEST_KNOWN_RATE_DATE = _RATES[0].effective_from
+app.add_middleware(
+    UploadBodyLimit, max_body_bytes=settings.max_upload_bytes + MULTIPART_OVERHEAD_BYTES
+)
+app.include_router(auth_router)
+app.include_router(cases_router)
 
 
 class TriageRequest(BaseModel):
@@ -72,7 +82,11 @@ class TriageResponse(BaseModel):
 
 @app.exception_handler(ValueError)
 async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
-    return JSONResponse(status_code=422, content={"detail": str(exc)})
+    # Log the route template, not the concrete path, so identifiers such as
+    # case ids in the URL never reach the logs.
+    route = getattr(request.scope.get("route"), "path", "<unmatched route>")
+    logger.warning("rejected by domain validation: %s %s: %s", request.method, route, exc)
+    return JSONResponse(status_code=422, content={"detail": GENERIC_UNPROCESSABLE})
 
 
 @app.get("/health")
@@ -81,13 +95,22 @@ def health() -> dict[str, str]:
 
 
 @app.post("/v1/triage", response_model=TriageResponse)
-def triage(request: TriageRequest) -> TriageResponse:
-    if request.first_payment_on < EARLIEST_KNOWN_RATE_DATE:
+def triage(
+    request: TriageRequest,
+    rates: Annotated[list[RateChange], Depends(get_rate_changes)],
+) -> TriageResponse:
+    if not rates:
+        raise HTTPException(
+            status_code=503,
+            detail="Interest rate history has not been loaded yet. Please try again later.",
+        )
+    earliest = min(rate.effective_from for rate in rates)
+    if request.first_payment_on < earliest:
         raise HTTPException(
             status_code=422,
             detail=(
                 "We do not yet have SBI MCLR history before "
-                f"{EARLIEST_KNOWN_RATE_DATE.isoformat()}, so we cannot estimate interest "
+                f"{earliest.isoformat()}, so we cannot estimate interest "
                 f"for a payment made on {request.first_payment_on.isoformat()}. Your case "
                 "may still be valid — please contact us."
             ),
@@ -95,7 +118,7 @@ def triage(request: TriageRequest) -> TriageResponse:
 
     result = run_triage(
         TriageInput(**request.model_dump()),
-        rates=_RATES,
+        rates=rates,
         spread=settings.interest_spread_over_mclr,
     )
     return TriageResponse(

@@ -4691,6 +4691,77 @@ git commit -m "chore: run SeaweedFS and ClamAV locally, add an intake smoke chec
 
 ## Handoff to Plan 2B
 
+### What the reviews changed during execution
+
+Plan 2A was executed task by task with spec and quality reviews. These changes go
+beyond the task text above and are now part of the codebase:
+
+- **Settings guard** compares decoded key bytes, rejects constant keys and short
+  OTP secrets, requires a real object-store endpoint in production, refuses the
+  development master key with any non-local store in every environment, and
+  reports configuration errors without echoing submitted values.
+- **MCLR import** rejects rates with more than 4 decimal places, requires
+  `--allow-correction` for source-only changes, accepts Excel UTF-8 BOMs, and
+  prints each correction and the covered date range.
+- **OTP** issuance and verification are serialised per destination with a
+  Postgres advisory lock; a 10-per-day cap and a 24-hour lockout after 15 failed
+  attempts bound guessing to ≈0.55% per account per year.
+- **Encryption format frozen:** the `RAE1` header is authenticated; document blobs
+  are bound to case and document ids via `encrypt_document`/`decrypt_document`; a
+  known-answer test guards the format.
+- **Scanner** has a total deadline, a reply-size cap, exact-match on `stream: OK`,
+  and `ScanTooLarge` for clamd's stream limit.
+- **Type detection** allows only a BOM/whitespace before `%PDF-` (polyglots are
+  refused), keeps Indic zero-width joiners in filenames, and recognises more HEIF
+  brands; downloads carry the detected type's extension.
+- **Upload path** never orphans a blob (any failure after `put` deletes it, and a
+  failed commit deletes a newly stored blob), logs integrity failures at CRITICAL,
+  takes a non-blocking upload slot first, and an ASGI middleware rejects
+  unauthenticated or oversized upload bodies before the multipart parser buffers
+  them. The DB pool is sized for upload concurrency.
+- **Local stack** binds every port to loopback, fronts the API with Caddy
+  (26 MB body limit), mounts `/tmp` as a 512 MB tmpfs, and sets ClamAV's
+  `StreamMaxLength` to 30 MB.
+
+### Must be done before real users or documents
+
+- **SMS:** DLT registration and an MSG91 `OtpSender`; per-IP and global limits on
+  `/v1/auth/otp/request`, Cloudflare bot protection, and an SMS spend alarm.
+- **Account takeover via recycled numbers:** record `last_login_at`; require a
+  second factor (linked email) before showing documents on SMS-only accounts
+  dormant ≥90 days; add `revoke_all_sessions(user)`.
+- **Lockout abuse:** monitoring and a support unlock; consider escalating lockouts.
+- **Per-user limits:** upload/download rate limits, a storage quota, and a download
+  concurrency cap. Per-IP limits so bogus bearer tokens cannot make the parser
+  buffer bodies.
+- **Master key:** offline backup (password manager + an offline copy), a tested
+  recovery drill, a key registry keyed by `kek_id` plus a re-wrap job before the
+  first rotation.
+- **Backups:** bucket versioning or object lock; back up Postgres at least as often
+  as the bucket (wrapped keys live only in Postgres).
+- **DPDP:** consent notice and record; retention and cleanup for `otp_challenges`
+  and `auth_sessions`; erasure must delete object-store blobs (DB cascades do not);
+  decide whether audit rows survive erasure as tombstones; encrypted swap or no
+  swap on the host (uploads are spooled to `/tmp`).
+- **Environments:** any non-local environment must set `ENVIRONMENT` explicitly; a
+  production compose file that supplies secrets instead of dev defaults; run
+  `alembic upgrade head` on container start; Caddy with the real domain and TLS;
+  pin image versions.
+- **MCLR history freshness:** triage must not silently use a stale latest rate.
+- **Frontend token storage:** decide between in-memory + refresh, or HttpOnly
+  SameSite cookies with CSRF protection; avoid `localStorage` without a strict CSP.
+
+### Later
+
+- A `DomainError` base type so programming-bug `ValueError`s surface as 500s.
+- Cache the MCLR rate list; move scanning and storage off the request thread.
+- Orphan-blob reconciliation job; periodic rescans when signatures update; a
+  policy for encrypted PDFs/archives (`Heuristics.Encrypted.*`).
+- A `reupload` audit action; `CSP: sandbox` and `CORP` headers on downloads; an
+  ASCII `filename=` fallback; a length CHECK on `cases.wrapped_dek`.
+- Email detection by `Subject:` alone; a clearer "re-export as UTF-8" error.
+
+
 Plan 2B (document processing) picks up every `documents` row with
 `processing_status = 'pending'` and adds:
 
@@ -4707,8 +4778,9 @@ Plan 2B (document processing) picks up every `documents` row with
 Carried forward from this plan:
 
 - The DLT registration and an MSG91 `OtpSender` are needed before production.
-- A blob can be orphaned if `blobstore.put` succeeds and the transaction then
-  fails. Add a reconciliation job that deletes storage keys with no `documents` row.
+- A blob can still be orphaned if the process crashes between `blobstore.put`
+  and the commit, or if the cleanup delete itself fails (it is logged). Add a
+  reconciliation job that deletes storage keys with no `documents` row.
 - The DPDP consent notice and its record are not built yet. They must exist
   before the first real upload.
 - Budget ~1 GB RAM for ClamAV on the production host.
