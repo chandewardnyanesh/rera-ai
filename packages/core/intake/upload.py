@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from packages.core.accounts.models import User
 from packages.core.intake.models import Case, Document, DocumentAccess
 from packages.core.intake.sniff import UnsupportedFile, detect, sanitize_filename
-from packages.core.storage.blobstore import BlobStore
+from packages.core.storage.blobstore import BlobNotFound, BlobStore
 from packages.core.storage.crypto import (
     DecryptionError,
     decrypt_document,
@@ -51,6 +51,19 @@ def _find_by_hash(session: Session, case: Case, digest: str) -> Document | None:
     )
 
 
+def _format_mb(max_bytes: int) -> str:
+    mb = max_bytes / (1024 * 1024)
+    return f"{mb:.1f}" if mb < 10 else f"{mb:.0f}"
+
+
+def _delete_quietly(blobstore: BlobStore, key: str) -> None:
+    """Best-effort cleanup. Never masks the error that triggered it."""
+    try:
+        blobstore.delete(key)
+    except Exception:
+        logger.warning("failed to delete orphaned blob %s", key, exc_info=True)
+
+
 def accept_upload(
     session: Session,
     *,
@@ -74,7 +87,7 @@ def accept_upload(
     if not data:
         raise UploadRejected("the file is empty")
     if len(data) > max_bytes:
-        raise FileTooLarge(f"the file is larger than {max_bytes // (1024 * 1024)} MB")
+        raise FileTooLarge(f"the file is larger than {_format_mb(max_bytes)} MB")
     try:
         detected = detect(data, filename)
     except UnsupportedFile as err:
@@ -126,11 +139,16 @@ def accept_upload(
             )
     except IntegrityError:
         # The same file was stored by a concurrent request between our check and insert.
-        blobstore.delete(key)
+        _delete_quietly(blobstore, key)
         raced = _find_by_hash(session, case, digest)
         if raced is None:
             raise
         return UploadOutcome(document=raced, created=False)
+    except BaseException:
+        # Anything else between storing the blob and recording its document
+        # (a DB error, a cancellation) must not leave the blob stranded.
+        _delete_quietly(blobstore, key)
+        raise
     return UploadOutcome(document=document, created=True)
 
 
@@ -148,10 +166,33 @@ def read_document(
     if document.case_id != case.id or case.user_id != user.id:
         raise PermissionError("this document does not belong to the user")
     dek = unwrap_data_key(case.wrapped_dek, kek=kek, case_id=case.id)
-    data = decrypt_document(
-        blobstore.get(document.storage_key), dek=dek, case_id=case.id, document_id=document.id
-    )
+    try:
+        blob = blobstore.get(document.storage_key)
+    except BlobNotFound:
+        logger.critical(
+            "document integrity failure: case=%s document=%s reason=%s",
+            case.id,
+            document.id,
+            "blob not found",
+        )
+        raise
+    try:
+        data = decrypt_document(blob, dek=dek, case_id=case.id, document_id=document.id)
+    except DecryptionError:
+        logger.critical(
+            "document integrity failure: case=%s document=%s reason=%s",
+            case.id,
+            document.id,
+            "decryption failed",
+        )
+        raise
     if hashlib.sha256(data).hexdigest() != document.sha256:
+        logger.critical(
+            "document integrity failure: case=%s document=%s reason=%s",
+            case.id,
+            document.id,
+            "hash mismatch",
+        )
         raise DecryptionError("stored document does not match its recorded hash")
     session.add(DocumentAccess(document_id=document.id, user_id=user.id, action="download", at=now))
     session.flush()

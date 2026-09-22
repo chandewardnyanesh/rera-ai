@@ -1,13 +1,16 @@
+import logging
 import os
 import uuid
 from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import DataError
 from sqlalchemy.orm import Session
 
 from packages.core.accounts.models import User
 from packages.core.accounts.users import get_or_create_user
+from packages.core.intake import upload as upload_module
 from packages.core.intake.cases import create_case
 from packages.core.intake.models import Case, Document, DocumentAccess
 from packages.core.intake.upload import (
@@ -19,7 +22,7 @@ from packages.core.intake.upload import (
     list_documents,
     read_document,
 )
-from packages.core.storage.blobstore import InMemoryBlobStore
+from packages.core.storage.blobstore import BlobNotFound, InMemoryBlobStore
 from packages.core.storage.crypto import (
     MAGIC,
     DecryptionError,
@@ -216,3 +219,166 @@ def test_documents_are_listed_and_fetched_within_their_case(db_session: Session)
     assert [d.id for d in list_documents(db_session, case=case)] == [document.id]
     assert get_case_document(db_session, case=case, document_id=document.id) is not None
     assert get_case_document(db_session, case=other_case, document_id=document.id) is None
+
+
+class _RaisingDeleteBlobStore:
+    """Wraps a real blob store but always fails to delete."""
+
+    def __init__(self, inner: InMemoryBlobStore) -> None:
+        self._inner = inner
+
+    def put(self, key: str, data: bytes) -> None:
+        self._inner.put(key, data)
+
+    def get(self, key: str) -> bytes:
+        return self._inner.get(key)
+
+    def delete(self, key: str) -> None:
+        raise RuntimeError("blob store is unreachable")
+
+
+def test_concurrent_duplicate_upload_returns_the_winner_and_leaves_one_blob(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user, case = _setup(db_session)
+    store, scanner = InMemoryBlobStore(), StubScanner()
+    first = _upload(db_session, user, case, store, scanner)
+
+    # Simulate two requests racing on the same bytes: the pre-scan dedupe lookup
+    # for the second request misses (the winner hasn't committed yet), so it
+    # proceeds to scan, encrypt, and attempt the insert, which then collides.
+    original_find = upload_module._find_by_hash
+    calls = {"n": 0}
+
+    def flaky_find(session: Session, case: Case, digest: str) -> Document | None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        return original_find(session, case, digest)
+
+    monkeypatch.setattr(upload_module, "_find_by_hash", flaky_find)
+
+    second = _upload(db_session, user, case, store, scanner, filename="copy.pdf")
+
+    assert second.created is False
+    assert second.document.id == first.document.id
+    assert len(store.blobs) == 1
+    assert len(_documents(db_session, case)) == 1
+    # The session must still be usable after the caught IntegrityError.
+    assert [d.id for d in list_documents(db_session, case=case)] == [first.document.id]
+
+
+def test_blob_is_removed_when_the_insert_fails(db_session: Session) -> None:
+    user, case = _setup(db_session)
+    store, scanner = InMemoryBlobStore(), StubScanner()
+    with pytest.raises(DataError):
+        accept_upload(
+            db_session,
+            case=case,
+            user=user,
+            filename="a.pdf",
+            data=PDF,
+            blobstore=store,
+            scanner=scanner,
+            kek=KEK,
+            max_bytes=LIMIT,
+            now="not-a-date",  # type: ignore[arg-type]
+        )
+    assert store.blobs == {}
+
+
+def test_failed_blob_cleanup_does_not_mask_the_original_error(db_session: Session) -> None:
+    user, case = _setup(db_session)
+    store = _RaisingDeleteBlobStore(InMemoryBlobStore())
+    scanner = StubScanner()
+    with pytest.raises(DataError):
+        accept_upload(
+            db_session,
+            case=case,
+            user=user,
+            filename="a.pdf",
+            data=PDF,
+            blobstore=store,
+            scanner=scanner,
+            kek=KEK,
+            max_bytes=LIMIT,
+            now="not-a-date",  # type: ignore[arg-type]
+        )
+
+
+def test_stranger_cannot_read_a_document_and_no_download_is_recorded(db_session: Session) -> None:
+    user, case = _setup(db_session)
+    stranger, _ = _setup(db_session)
+    store = InMemoryBlobStore()
+    document = _upload(db_session, user, case, store, StubScanner()).document
+    with pytest.raises(PermissionError):
+        read_document(
+            db_session,
+            document=document,
+            case=case,
+            user=stranger,
+            blobstore=store,
+            kek=KEK,
+            now=NOW,
+        )
+    actions = db_session.scalars(
+        select(DocumentAccess.action).where(DocumentAccess.document_id == document.id)
+    ).all()
+    assert actions == ["upload"]
+
+
+def test_integrity_failure_is_logged_critically_and_not_audited(
+    db_session: Session, caplog: pytest.LogCaptureFixture
+) -> None:
+    user, case = _setup(db_session)
+    store = InMemoryBlobStore()
+    document = _upload(db_session, user, case, store, StubScanner()).document
+    dek = unwrap_data_key(case.wrapped_dek, kek=KEK, case_id=case.id)
+    store.blobs[document.storage_key] = encrypt_document(
+        b"%PDF-1.7 forged", dek=dek, case_id=case.id, document_id=document.id
+    )
+    caplog.set_level(logging.CRITICAL, logger="rera.intake")
+    with pytest.raises(DecryptionError):
+        read_document(
+            db_session, document=document, case=case, user=user, blobstore=store, kek=KEK, now=NOW
+        )
+    critical_records = [r for r in caplog.records if r.levelno == logging.CRITICAL]
+    assert len(critical_records) == 1
+    assert critical_records[0].name == "rera.intake"
+    assert str(document.id) in critical_records[0].getMessage()
+    actions = db_session.scalars(
+        select(DocumentAccess.action).where(DocumentAccess.document_id == document.id)
+    ).all()
+    assert actions == ["upload"]
+
+
+def test_missing_blob_is_logged_critically(
+    db_session: Session, caplog: pytest.LogCaptureFixture
+) -> None:
+    user, case = _setup(db_session)
+    store = InMemoryBlobStore()
+    document = _upload(db_session, user, case, store, StubScanner()).document
+    del store.blobs[document.storage_key]
+    caplog.set_level(logging.CRITICAL, logger="rera.intake")
+    with pytest.raises(BlobNotFound):
+        read_document(
+            db_session, document=document, case=case, user=user, blobstore=store, kek=KEK, now=NOW
+        )
+    critical_records = [r for r in caplog.records if r.levelno == logging.CRITICAL]
+    assert len(critical_records) == 1
+    assert str(document.id) in critical_records[0].getMessage()
+
+
+def test_size_limit_message_is_readable(db_session: Session) -> None:
+    user, case = _setup(db_session)
+    max_bytes = 512 * 1024
+    with pytest.raises(FileTooLarge, match="0.5 MB"):
+        _upload(
+            db_session,
+            user,
+            case,
+            InMemoryBlobStore(),
+            StubScanner(),
+            data=b"x" * (max_bytes + 1),
+            max_bytes=max_bytes,
+        )
