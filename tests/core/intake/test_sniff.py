@@ -95,3 +95,19 @@ def test_long_filenames_are_truncated_keeping_the_extension() -> None:
     name = sanitize_filename("a" * 400 + ".pdf")
     assert len(name) == 255
     assert name.endswith(".pdf")
+
+
+@pytest.mark.parametrize("brand", [b"ftyphevc", b"ftypmsf1", b"ftypheif"])
+def test_other_iphone_heif_brands_are_images(brand: bytes) -> None:
+    assert detect(b"\x00\x00\x00\x18" + brand + b"\x00\x00", "IMG.HEIC") == Detected(
+        "image", "image/heic"
+    )
+
+
+def test_zero_width_joiners_in_indic_names_are_kept() -> None:
+    name = "\u0915\u094d\u200d\u0937 \u092a\u0924\u094d\u0930.pdf"
+    assert sanitize_filename(name) == name
+
+
+def test_bidi_override_is_still_removed() -> None:
+    assert sanitize_filename("invoice\u202efdp.exe") == "invoicefdp.exe"

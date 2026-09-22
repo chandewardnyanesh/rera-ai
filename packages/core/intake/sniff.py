@@ -11,7 +11,20 @@ _PDF_SNIFF_WINDOW = 1024
 _WHATSAPP_LINE = re.compile(r"^\[?\d{1,2}/\d{1,2}/\d{2,4},\s+\d{1,2}:\d{2}")
 _EMAIL_FROM = re.compile(r"(?im)^from:\s")
 _EMAIL_OTHER = re.compile(r"(?im)^(subject|date|received|message-id|to):\s")
-_HEIC_BRANDS = {b"ftypheic", b"ftypheix", b"ftypheim", b"ftypheis", b"ftypmif1"}
+_HEIC_BRANDS = {
+    b"ftypheic",
+    b"ftypheix",
+    b"ftypheim",
+    b"ftypheis",
+    b"ftyphevc",
+    b"ftypmif1",
+    b"ftypmsf1",
+    b"ftypheif",
+}
+# Zero-width joiner/non-joiner shape Indic scripts correctly and are kept; every
+# other control or format character (including bidi overrides such as U+202E,
+# used to disguise "exe" as "pdf") is removed.
+_KEPT_FORMAT_CHARS = {"\u200c", "\u200d"}
 
 
 class UnsupportedFile(ValueError):
@@ -79,7 +92,9 @@ def _looks_like_whatsapp(text: str) -> bool:
 def sanitize_filename(raw: str) -> str:
     """A display-safe base name: no path, no control characters, <= 255 chars."""
     name = PurePosixPath(raw.replace("\\", "/")).name
-    name = "".join(ch for ch in name if unicodedata.category(ch)[0] != "C").strip()
+    name = "".join(
+        ch for ch in name if unicodedata.category(ch)[0] != "C" or ch in _KEPT_FORMAT_CHARS
+    ).strip()
     if name in {"", ".", ".."}:
         return "upload"
     if len(name) > MAX_FILENAME:
