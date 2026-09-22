@@ -1,4 +1,5 @@
 import os
+import threading
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -234,7 +235,11 @@ def test_commit_failure_removes_the_new_blob(
 
 
 class _NeverAvailableSlots:
-    def acquire(self, timeout: float | None = None) -> bool:
+    def __init__(self) -> None:
+        self.calls: list[bool] = []
+
+    def acquire(self, blocking: bool = True) -> bool:
+        self.calls.append(blocking)
         return False
 
     def release(self) -> None:
@@ -252,3 +257,75 @@ def test_too_many_concurrent_uploads_is_503(api_session: Session, storage: Stora
     assert response.status_code == 503
     assert "Too many uploads" in response.json()["detail"]
     assert storage.store.blobs == {}
+
+
+def test_no_slot_is_an_immediate_503(api_session: Session, storage: Storage) -> None:
+    # A case id that does not exist would be a 404: the 503 proves the slot is
+    # taken before the case is looked up, and never waited for.
+    slots = _NeverAvailableSlots()
+    app.dependency_overrides[get_upload_slots] = lambda: slots
+    try:
+        response = _upload(_headers(api_session), str(uuid.uuid4()))
+    finally:
+        app.dependency_overrides.pop(get_upload_slots, None)
+    assert response.status_code == 503
+    assert slots.calls == [False]
+
+
+def test_upload_slots_are_released_after_errors(api_session: Session, storage: Storage) -> None:
+    headers = _headers(api_session)
+    case_id = _new_case(headers)
+    slots = threading.BoundedSemaphore(1)
+    app.dependency_overrides[get_upload_slots] = lambda: slots
+    try:
+        oversized = _upload(headers, case_id, data=b"%PDF-1.7" + b"x" * (LIMIT * 2))
+        unsupported = _upload(headers, case_id, data=b"MZ\x90\x00")
+        valid = _upload(headers, case_id)
+    finally:
+        app.dependency_overrides.pop(get_upload_slots, None)
+    assert [oversized.status_code, unsupported.status_code, valid.status_code] == [413, 422, 201]
+    assert slots.acquire(blocking=False)
+
+
+def test_upload_routes_require_sign_in(api_session: Session, storage: Storage) -> None:
+    case_id, document_id = uuid.uuid4(), uuid.uuid4()
+    assert _upload({}, str(case_id)).status_code == 401
+    assert client.get(f"/v1/cases/{case_id}/documents").status_code == 401
+    content_url = f"/v1/cases/{case_id}/documents/{document_id}/content"
+    assert client.get(content_url).status_code == 401
+
+
+def test_malformed_uuid_without_a_token_is_401(api_session: Session, storage: Storage) -> None:
+    response = _upload({}, "not-a-uuid")
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Please sign in."}
+    assert response.headers["www-authenticate"] == "Bearer"
+    assert client.get("/v1/cases/not-a-uuid/documents").status_code == 401
+
+
+def test_commit_failure_on_a_duplicate_keeps_the_existing_blob(
+    api_session: Session, storage: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = _headers(api_session)
+    case_id = _new_case(headers)
+    assert _upload(headers, case_id).status_code == 201
+    (original_key,) = storage.store.blobs
+
+    real_commit = api_session.commit
+    failures = iter([RuntimeError("db exploded")])
+
+    def _fail_once() -> None:
+        error = next(failures, None)
+        if error is not None:
+            raise error
+        real_commit()
+
+    monkeypatch.setattr(api_session, "commit", _fail_once)
+    crashing_client = TestClient(app, raise_server_exceptions=False)
+    response = crashing_client.post(
+        f"/v1/cases/{case_id}/documents",
+        files={"file": ("again.pdf", PDF, "application/pdf")},
+        headers=headers,
+    )
+    assert response.status_code == 500
+    assert list(storage.store.blobs) == [original_key]

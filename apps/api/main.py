@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, model_validator
 from apps.api.deps import get_rate_changes
 from apps.api.routes.auth import router as auth_router
 from apps.api.routes.cases import router as cases_router
+from apps.api.upload_limits import UploadBodyLimit
 from packages.core.relief.interest import MAX_TRANCHE_AMOUNT
 from packages.core.relief.rate_periods import RateChange
 from packages.core.settings import settings
@@ -29,7 +30,13 @@ def today_ist() -> date:
     return datetime.now(tz=IST).date()
 
 
+# Multipart framing (boundaries, part headers) on top of the largest file allowed.
+MULTIPART_OVERHEAD_BYTES = 64 * 1024
+
 app = FastAPI(title="RERA AI API")
+app.add_middleware(
+    UploadBodyLimit, max_body_bytes=settings.max_upload_bytes + MULTIPART_OVERHEAD_BYTES
+)
 app.include_router(auth_router)
 app.include_router(cases_router)
 

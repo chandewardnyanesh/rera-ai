@@ -56,7 +56,7 @@ def _format_mb(max_bytes: int) -> str:
     return f"{mb:.1f}" if mb < 10 else f"{mb:.0f}"
 
 
-def _delete_quietly(blobstore: BlobStore, key: str) -> None:
+def delete_quietly(blobstore: BlobStore, key: str) -> None:
     """Best-effort cleanup. Never masks the error that triggered it."""
     try:
         blobstore.delete(key)
@@ -139,7 +139,7 @@ def accept_upload(
             )
     except IntegrityError:
         # The same file was stored by a concurrent request between our check and insert.
-        _delete_quietly(blobstore, key)
+        delete_quietly(blobstore, key)
         raced = _find_by_hash(session, case, digest)
         if raced is None:
             raise
@@ -147,7 +147,7 @@ def accept_upload(
     except BaseException:
         # Anything else between storing the blob and recording its document
         # (a DB error, a cancellation) must not leave the blob stranded.
-        _delete_quietly(blobstore, key)
+        delete_quietly(blobstore, key)
         raise
     return UploadOutcome(document=document, created=True)
 

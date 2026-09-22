@@ -1,8 +1,7 @@
-import contextlib
 import threading
 import uuid
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Protocol
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Response, UploadFile
@@ -27,6 +26,7 @@ from packages.core.intake.upload import (
     ScannerUnavailable,
     UploadRejected,
     accept_upload,
+    delete_quietly,
     get_case_document,
     list_documents,
     read_document,
@@ -45,11 +45,17 @@ _TOO_MANY_UPLOADS = "Too many uploads in progress; please try again shortly."
 _DOCUMENT_UNAVAILABLE = "This document is temporarily unavailable. Please contact support."
 
 
-def get_upload_slots() -> threading.BoundedSemaphore:
+class UploadSlots(Protocol):
+    def acquire(self, blocking: bool = ...) -> bool: ...
+
+    def release(self) -> None: ...
+
+
+def get_upload_slots() -> UploadSlots:
     return _upload_slots
 
 
-UploadSlotsDep = Annotated[threading.BoundedSemaphore, Depends(get_upload_slots)]
+UploadSlotsDep = Annotated[UploadSlots, Depends(get_upload_slots)]
 
 
 class CaseCreate(BaseModel):
@@ -128,10 +134,12 @@ def upload(
     limit: UploadLimitDep,
     slots: UploadSlotsDep,
 ) -> DocumentOut:
-    case = _owned_case(session, case_id, user)
-    if not slots.acquire(timeout=30):
+    # Taken first and never waited for: a queued upload would otherwise hold a
+    # worker thread and a database connection while it waits.
+    if not slots.acquire(blocking=False):
         raise HTTPException(status_code=503, detail=_TOO_MANY_UPLOADS)
     try:
+        case = _owned_case(session, case_id, user)
         data = file.file.read(limit + 1)
         try:
             outcome = accept_upload(
@@ -156,8 +164,7 @@ def upload(
             session.commit()
         except Exception:
             if outcome.created:
-                with contextlib.suppress(Exception):
-                    blobstore.delete(outcome.document.storage_key)
+                delete_quietly(blobstore, outcome.document.storage_key)
             raise
     finally:
         slots.release()
