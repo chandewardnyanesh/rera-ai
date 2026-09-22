@@ -4,9 +4,11 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 MAX_FILENAME = 255
-# PDF readers tolerate up to 1024 bytes of junk (a UTF-8 BOM, whitespace, or
-# other preamble some generators emit) before the "%PDF-" header.
+# Some generators emit a UTF-8 BOM or whitespace before "%PDF-". Only that is
+# tolerated: allowing arbitrary bytes would let a polyglot (an HTML page, a ZIP,
+# or an executable with "%PDF-" tucked near its start) pass as a PDF.
 _PDF_SNIFF_WINDOW = 1024
+_UTF8_BOM = b"\xef\xbb\xbf"
 
 _WHATSAPP_LINE = re.compile(r"^\[?\d{1,2}/\d{1,2}/\d{2,4},\s+\d{1,2}:\d{2}")
 _EMAIL_FROM = re.compile(r"(?im)^from:\s")
@@ -45,7 +47,7 @@ _UNSUPPORTED = (
 
 def detect(data: bytes, filename: str) -> Detected:
     """Identify a file from its bytes. The filename only separates text kinds."""
-    if b"%PDF-" in data[:_PDF_SNIFF_WINDOW]:
+    if _is_pdf(data):
         return Detected("pdf", "application/pdf")
     if data.startswith(b"\xff\xd8\xff"):
         return Detected("image", "image/jpeg")
@@ -65,6 +67,14 @@ def detect(data: bytes, filename: str) -> Detected:
     if _looks_like_whatsapp(text):
         return Detected("whatsapp_export", "text/plain")
     return Detected("text", "text/plain")
+
+
+def _is_pdf(data: bytes) -> bool:
+    index = data.find(b"%PDF-", 0, _PDF_SNIFF_WINDOW)
+    if index < 0:
+        return False
+    preamble = data[:index].removeprefix(_UTF8_BOM)
+    return preamble.strip(b" \t\r\n\f") == b""
 
 
 def _as_text(data: bytes) -> str | None:

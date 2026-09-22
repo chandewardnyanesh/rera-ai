@@ -44,12 +44,11 @@ def test_content_wins_over_a_misleading_extension() -> None:
     [
         b"\xef\xbb\xbf%PDF-1.4\n...",  # UTF-8 BOM before the header
         b"   \n%PDF-1.4\n...",  # whitespace before the header
-        b"\x00" * 200 + b"%PDF-1.4\n...",  # arbitrary junk, still within 1024 bytes
+        b"\xef\xbb\xbf\r\n %PDF-1.4\n...",  # BOM then whitespace
     ],
 )
 def test_pdf_header_tolerates_a_short_preamble(data: bytes) -> None:
-    # Real-world generators sometimes emit a BOM or stray bytes before "%PDF-".
-    # PDF readers tolerate up to 1024 bytes of such preamble; so do we.
+    # Real-world generators sometimes emit a BOM or whitespace before "%PDF-".
     assert detect(data, "agreement.pdf") == Detected("pdf", "application/pdf")
 
 
@@ -111,3 +110,17 @@ def test_zero_width_joiners_in_indic_names_are_kept() -> None:
 
 def test_bidi_override_is_still_removed() -> None:
     assert sanitize_filename("invoice\u202efdp.exe") == "invoicefdp.exe"
+
+
+@pytest.mark.parametrize(
+    ("data", "filename"),
+    [
+        (b"<html><!--%PDF-1.4--><script>alert(1)</script></html>", "evil.html"),
+        (b"PK\x03\x04" + b"\x00" * 26 + b"%PDF-1.4", "payload.jar"),
+        (b"MZ\x90\x00" + b"\x00" * 60 + b"%PDF-1.4", "invoice.pdf"),
+        (b"\x00" * 200 + b"%PDF-1.4\n...", "agreement.pdf"),
+    ],
+)
+def test_polyglots_with_a_buried_pdf_header_are_refused(data: bytes, filename: str) -> None:
+    with pytest.raises(UnsupportedFile, match="unsupported file type"):
+        detect(data, filename)
