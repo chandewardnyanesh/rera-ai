@@ -7,7 +7,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from packages.core.storage.scanner import ClamdScanner, ScanError, ScanResult
+from packages.core.storage.scanner import ClamdScanner, ScanError, ScanResult, ScanTooLarge
 
 EICAR_MARKER = b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE"
 
@@ -102,7 +102,7 @@ def test_empty_data_is_scanned(clamd: socketserver.ThreadingTCPServer) -> None:
 
 
 def test_error_reply_raises(clamd: socketserver.ThreadingTCPServer) -> None:
-    with pytest.raises(ScanError, match="size limit"):
+    with pytest.raises(ScanTooLarge, match="size limit"):
         _scanner(clamd).scan(b"TRIGGER-ERROR")
 
 

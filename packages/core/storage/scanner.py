@@ -13,6 +13,10 @@ class ScanError(Exception):
     """The scan could not be completed. Treat the file as unsafe."""
 
 
+class ScanTooLarge(ScanError):
+    """The scanner refused the file because it exceeded its own size limit."""
+
+
 @dataclass(frozen=True)
 class ScanResult:
     clean: bool
@@ -99,4 +103,6 @@ class ClamdScanner:
         if reply.startswith("stream: ") and reply.endswith(" FOUND"):
             signature = reply.removeprefix("stream:").removesuffix("FOUND").strip()
             return ScanResult(clean=False, signature=signature, scanner=self.name)
+        if "size limit" in reply:
+            raise ScanTooLarge(f"virus scanner error: {reply}")
         raise ScanError(f"virus scanner error: {reply or 'empty reply'}")
