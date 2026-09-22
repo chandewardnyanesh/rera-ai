@@ -2,6 +2,7 @@ import socket
 import socketserver
 import struct
 import threading
+import time
 from collections.abc import Iterator
 
 import pytest
@@ -36,6 +37,20 @@ class FakeClamd(socketserver.BaseRequestHandler):
         server = self.server
         server.commands.append(command)  # type: ignore[attr-defined]
         server.payloads.append(bytes(payload))  # type: ignore[attr-defined]
+        if payload == b"TRICKLE":
+            try:
+                for _ in range(50):
+                    self.request.sendall(b"x")
+                    time.sleep(0.2)
+            except OSError:
+                pass
+            return
+        if payload == b"FLOOD":
+            self.request.sendall(b"x" * 10_000 + b"\0")
+            return
+        if payload == b"WEIRD-OK":
+            self.request.sendall(b"stream: Heuristics.Something OK\0")
+            return
         if payload == b"TRIGGER-ERROR":
             reply = b"INSTREAM size limit exceeded. ERROR\0"
         elif EICAR_MARKER in payload:
@@ -98,3 +113,26 @@ def test_unreachable_daemon_raises() -> None:
     probe.close()
     with pytest.raises(ScanError, match="unreachable"):
         ClamdScanner(host="127.0.0.1", port=port, timeout=1.0).scan(b"data")
+
+
+def test_reply_that_merely_ends_in_ok_is_an_error(
+    clamd: socketserver.ThreadingTCPServer,
+) -> None:
+    with pytest.raises(ScanError, match="virus scanner error"):
+        _scanner(clamd).scan(b"WEIRD-OK")
+
+
+def test_overlong_reply_is_an_error(clamd: socketserver.ThreadingTCPServer) -> None:
+    with pytest.raises(ScanError, match="too long"):
+        _scanner(clamd).scan(b"FLOOD")
+
+
+def test_a_trickling_daemon_is_bounded_by_the_total_deadline(
+    clamd: socketserver.ThreadingTCPServer,
+) -> None:
+    host, port = clamd.server_address[:2]
+    scanner = ClamdScanner(host=str(host), port=int(port), timeout=5.0, total_timeout=1.0)
+    started = time.monotonic()
+    with pytest.raises(ScanError, match="time limit"):
+        scanner.scan(b"TRICKLE")
+    assert time.monotonic() - started < 3.0
