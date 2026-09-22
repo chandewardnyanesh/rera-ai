@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from apps.api.deps import get_rate_changes
 from apps.api.routes.auth import router as auth_router
+from apps.api.routes.cases import router as cases_router
 from packages.core.relief.interest import MAX_TRANCHE_AMOUNT
 from packages.core.relief.rate_periods import RateChange
 from packages.core.settings import settings
@@ -30,6 +31,7 @@ def today_ist() -> date:
 
 app = FastAPI(title="RERA AI API")
 app.include_router(auth_router)
+app.include_router(cases_router)
 
 
 class TriageRequest(BaseModel):

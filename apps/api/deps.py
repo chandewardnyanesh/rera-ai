@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Depends, HTTPException
@@ -12,6 +13,9 @@ from packages.core.clock import utcnow
 from packages.core.db import SessionFactory
 from packages.core.relief.rate_periods import RateChange
 from packages.core.relief.rates_store import load_rate_changes
+from packages.core.settings import settings
+from packages.core.storage.blobstore import BlobStore, S3BlobStore
+from packages.core.storage.scanner import ClamdScanner, Scanner
 
 
 def get_session() -> Iterator[Session]:
@@ -62,3 +66,30 @@ CurrentUser = Annotated[User, Depends(current_user)]
 
 def get_otp_sender() -> OtpSender:
     return ConsoleOtpSender()
+
+
+@lru_cache(maxsize=1)
+def _s3_blobstore() -> S3BlobStore:
+    return S3BlobStore.from_settings(settings)
+
+
+def get_blobstore() -> BlobStore:
+    return _s3_blobstore()
+
+
+def get_scanner() -> Scanner:
+    return ClamdScanner.from_settings(settings)
+
+
+def get_kek() -> bytes:
+    return settings.master_key()
+
+
+def get_upload_limit() -> int:
+    return settings.max_upload_bytes
+
+
+BlobStoreDep = Annotated[BlobStore, Depends(get_blobstore)]
+ScannerDep = Annotated[Scanner, Depends(get_scanner)]
+KekDep = Annotated[bytes, Depends(get_kek)]
+UploadLimitDep = Annotated[int, Depends(get_upload_limit)]

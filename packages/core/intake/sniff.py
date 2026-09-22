@@ -99,6 +99,35 @@ def _looks_like_whatsapp(text: str) -> bool:
     return False
 
 
+_DOWNLOAD_EXTENSIONS = {
+    "application/pdf": ".pdf",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/heic": ".heic",
+    "message/rfc822": ".eml",
+    "text/plain": ".txt",
+}
+_JPEG_ALIASES = {".jpeg"}
+
+
+def download_filename(original_filename: str, media_type: str) -> str:
+    """The name to offer on download: always ending in the detected type's extension.
+
+    A file detected as `pdf` but uploaded as `payload.exe` downloads as
+    `payload.exe.pdf`, so a user cannot be tricked into running it.
+    """
+    extension = _DOWNLOAD_EXTENSIONS.get(media_type)
+    if extension is None:
+        return original_filename
+    lowered = original_filename.lower()
+    if lowered.endswith(extension):
+        return original_filename
+    if extension == ".jpg" and any(lowered.endswith(alias) for alias in _JPEG_ALIASES):
+        return original_filename
+    return original_filename + extension
+
+
 def sanitize_filename(raw: str) -> str:
     """A display-safe base name: no path, no control characters, <= 255 chars."""
     name = PurePosixPath(raw.replace("\\", "/")).name

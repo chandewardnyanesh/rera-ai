@@ -1,6 +1,12 @@
 import pytest
 
-from packages.core.intake.sniff import Detected, UnsupportedFile, detect, sanitize_filename
+from packages.core.intake.sniff import (
+    Detected,
+    UnsupportedFile,
+    detect,
+    download_filename,
+    sanitize_filename,
+)
 
 ANDROID_CHAT = (
     "12/03/2021, 10:15 - Rahul (Builder): Possession will be in December\n"
@@ -124,3 +130,34 @@ def test_bidi_override_is_still_removed() -> None:
 def test_polyglots_with_a_buried_pdf_header_are_refused(data: bytes, filename: str) -> None:
     with pytest.raises(UnsupportedFile, match="unsupported file type"):
         detect(data, filename)
+
+
+@pytest.mark.parametrize(
+    ("original", "media_type", "expected"),
+    [
+        ("payload.exe", "application/pdf", "payload.exe.pdf"),
+        ("agreement.pdf", "application/pdf", "agreement.pdf"),
+        ("agreement.PDF", "application/pdf", "agreement.PDF"),
+        ("site.jpg", "image/jpeg", "site.jpg"),
+        ("site.jpeg", "image/jpeg", "site.jpeg"),
+        ("site.JPEG", "image/jpeg", "site.JPEG"),
+        ("photo", "image/jpeg", "photo.jpg"),
+        ("site.png", "image/png", "site.png"),
+        ("photo.pdf", "image/png", "photo.pdf.png"),
+        ("site.webp", "image/webp", "site.webp"),
+        ("IMG_0001.HEIC", "image/heic", "IMG_0001.HEIC"),
+        ("IMG_0001", "image/heic", "IMG_0001.heic"),
+        ("update.eml", "message/rfc822", "update.eml"),
+        ("pasted.txt", "message/rfc822", "pasted.txt.eml"),
+        ("notes.txt", "text/plain", "notes.txt"),
+        ("notes", "text/plain", "notes.txt"),
+    ],
+)
+def test_download_filename_carries_the_detected_extension(
+    original: str, media_type: str, expected: str
+) -> None:
+    assert download_filename(original, media_type) == expected
+
+
+def test_download_filename_leaves_unknown_media_types_alone() -> None:
+    assert download_filename("weird", "application/octet-stream") == "weird"

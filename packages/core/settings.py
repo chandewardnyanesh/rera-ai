@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     clamd_host: str = "localhost"
     clamd_port: int = 3310
     max_upload_bytes: int = Field(default=25 * 1024 * 1024, gt=0)
+    # Each upload holds ~75-100 MB at peak (raw bytes, scan buffer, ciphertext).
+    # Bounds how many can run at once in a single process.
+    max_concurrent_uploads: int = Field(default=8, ge=1)
 
     @field_validator("interest_spread_over_mclr")
     @classmethod
