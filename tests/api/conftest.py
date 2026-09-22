@@ -7,8 +7,8 @@ from sqlalchemy.orm import Session
 
 from apps.api.deps import get_otp_sender, get_rate_changes, get_session
 from apps.api.main import app
-from packages.core.accounts.otp import Channel
 from packages.core.relief.rate_periods import RateChange
+from tests.fakes import RecordingSender
 
 FLAT_RATES = (RateChange(effective_from=date(2020, 1, 1), mclr=Decimal("0.1000")),)
 
@@ -20,18 +20,6 @@ def seeded_rates() -> Iterator[list[RateChange]]:
     app.dependency_overrides[get_rate_changes] = lambda: rates
     yield rates
     app.dependency_overrides.pop(get_rate_changes, None)
-
-
-class RecordingSender:
-    def __init__(self) -> None:
-        self.sent: list[tuple[Channel, str, str]] = []
-
-    def send(self, channel: Channel, destination: str, code: str) -> None:
-        self.sent.append((channel, destination, code))
-
-    @property
-    def last_code(self) -> str:
-        return self.sent[-1][2]
 
 
 @pytest.fixture

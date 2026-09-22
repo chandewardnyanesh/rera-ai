@@ -35,7 +35,7 @@ class Settings(BaseSettings):
 
     # Document storage. The master key (KEK) wraps a data key per case.
     master_key_b64: SecretStr = SecretStr(DEV_MASTER_KEY_B64)
-    master_key_id: str = "v1"
+    master_key_id: str = Field(default="v1", min_length=1, max_length=16)
     s3_endpoint_url: str | None = "http://localhost:8333"
     s3_bucket: str = "rera-documents"
     s3_access_key_id: SecretStr = SecretStr("rera-dev")

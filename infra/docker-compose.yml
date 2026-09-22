@@ -39,7 +39,7 @@ services:
     environment:
       # The image's /init entrypoint rewrites clamd.conf from CLAMD_CONF_*
       # env vars at start. StreamMaxLength must be >= the app's upload cap
-      # (26 MB via Caddy) or legitimate large uploads are refused as too big.
+      # (25 MiB, with Caddy at 26 MiB) or legitimate large uploads are refused.
       CLAMD_CONF_StreamMaxLength: "30M"
     healthcheck:
       test: ["CMD", "clamdcheck.sh"]

@@ -60,7 +60,8 @@ docker compose -f infra/docker-compose.yml up -d api caddy
 ```
 
 and reach the API through Caddy at `http://127.0.0.1:8080` instead of the
-api container's own port. Caddy enforces a 26 MB request body limit before
+api container's own port. Caddy enforces a 26 MiB request body limit (just above the app's 25 MiB cap
+plus multipart overhead) before
 the request reaches the app — the app's own 25 MB upload cap is a backstop
 for the cases a proxy limit can't cover (e.g. Content-Length is checked by
 the app before any proxy-level streaming limit can react, so for an

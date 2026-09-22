@@ -4778,8 +4778,9 @@ Plan 2B (document processing) picks up every `documents` row with
 Carried forward from this plan:
 
 - The DLT registration and an MSG91 `OtpSender` are needed before production.
-- A blob can be orphaned if `blobstore.put` succeeds and the transaction then
-  fails. Add a reconciliation job that deletes storage keys with no `documents` row.
+- A blob can still be orphaned if the process crashes between `blobstore.put`
+  and the commit, or if the cleanup delete itself fails (it is logged). Add a
+  reconciliation job that deletes storage keys with no `documents` row.
 - The DPDP consent notice and its record are not built yet. They must exist
   before the first real upload.
 - Budget ~1 GB RAM for ClamAV on the production host.

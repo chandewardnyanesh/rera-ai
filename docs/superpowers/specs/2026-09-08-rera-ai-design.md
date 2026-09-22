@@ -127,13 +127,13 @@ India-residency upgrade if B2B or enterprise customers require it.
 | API | Python 3.12 + FastAPI + Pydantic v2 | Pydantic schemas are the extraction contract. 3.12 not 3.14 for library maturity |
 | Workers | ARQ (async, Redis-backed) | Celery is excess machinery for one operator |
 | DB | Postgres 16 + pgvector | Relational spine and vector index in one system |
-| Storage | Cloudflare R2 | Zero egress; envelope encryption, per-case data keys |
+| Storage | Cloudflare R2 (SeaweedFS locally) | Zero egress; envelope encryption, per-case data keys. MinIO images are no longer published |
 | Web | Next.js 15, same VPS, Docker | Upload and confirmation UIs are genuinely interactive |
-| PDF text | PyMuPDF first | Most agreements are digital-native. OCR only on failure |
-| OCR | PaddleOCR (Apache-2.0) | Licence-safe for commercial use |
+| PDF text | pypdfium2 first | Most agreements are digital-native. OCR only on failure. BSD/Apache-licensed — PyMuPDF was rejected because it is AGPL/commercial dual-licensed |
+| OCR | Tesseract (eng+hin+mar) behind an `OcrEngine` interface | Licence-safe and light on an 8 GB host; PaddleOCR only if it measurably reads real scans better |
 | Embeddings | BGE-M3, self-hosted | Zero marginal cost; handles Marathi/Hindi |
 | LLM | Haiku 4.5 (extraction), Sonnet 5 (reasoning/drafting), Opus 5 (low-confidence escalation) | Routing is what keeps the build inside budget |
-| Auth | Phone OTP (MSG91) + email magic link | DLT registration has ~2 week lead time; start week 1 |
+| Auth | One-time code by SMS (MSG91) or email; opaque bearer sessions | DLT registration has ~2 week lead time; start week 1 |
 | Payments | Razorpay | UPI is non-negotiable for Indian consumers |
 | Errors | Sentry free tier | |
 | Uptime | Uptime Kuma, same host | |
@@ -386,8 +386,8 @@ deterministic fallback.
 
 ### Stage 1 — Ingest
 
-Upload -> ClamAV scan -> R2 with per-case envelope encryption -> PyMuPDF text
-extraction. PaddleOCR only when the text layer is missing or unusable. Assumption
+Upload -> ClamAV scan -> R2 with per-case envelope encryption -> pypdfium2 text
+extraction. Tesseract OCR only when the text layer is missing or unusable. Assumption
 to measure early: OCR is needed on roughly a quarter of documents.
 
 Three paths need real work:
@@ -534,7 +534,9 @@ financial history. Non-negotiable:
 ### 6.4 Security baseline
 
 Per-case envelope encryption (data key per case, master key in secrets, never in
-the repo); short-lived signed R2 URLs; encrypted nightly Postgres backups to R2
+the repo); documents are decrypted and streamed by the API, never served by
+pre-signed storage URLs, because blobs are encrypted server-side; encrypted nightly
+Postgres backups to R2
 with **tested restores**; PII scrubbing in logs and Sentry; OTP and upload rate
 limits; audit log on every document access; 2FA on admin.
 
@@ -550,7 +552,7 @@ stored content. Build the crawler to be trivially throttleable.
 |---|---|---|
 | 0–1 | Foundations | Pvt Ltd filing, **DLT registration started (long lead)**, domain, repo, Compose stack, CI/CD, Sentry. Advocate #1 engaged |
 | 1–2 | Corpus | Act + MH Rules + regulations + circulars ingested and node-ID'd. Order crawler running. Project registry loaded. MCLR table + monthly task |
-| 2–3 | Ingest | Auth, upload, ClamAV, PyMuPDF/PaddleOCR, chunking, WhatsApp + `.eml` parsers |
+| 2–3 | Ingest | Auth, upload, ClamAV, pypdfium2/Tesseract, chunking, WhatsApp + `.eml` parsers |
 | 3–5 | Extraction & confirmation | Pydantic schemas per doc type, Haiku extractors with quote-anchoring, **the confirmation UI** |
 | 5–7 | Modules | Module framework, T1 modules, relief calculators, first golden cases. **Advocate review #1** |
 | 7–8 | Breadth | T2 modules, hybrid retrieval, promise-vs-reality diff, T3 triage stubs, evidence + strength rubric |

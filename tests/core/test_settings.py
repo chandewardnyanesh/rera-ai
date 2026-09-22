@@ -140,3 +140,8 @@ def test_configuration_errors_do_not_echo_secrets() -> None:
     assert "invalid configuration" in result.stderr
     assert "leaky" not in result.stderr
     assert "leaky" not in result.stdout
+
+
+def test_master_key_id_must_fit_the_cases_column() -> None:
+    with pytest.raises(ValidationError):
+        Settings(master_key_id="x" * 17)

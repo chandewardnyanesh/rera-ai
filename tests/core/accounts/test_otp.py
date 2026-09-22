@@ -23,21 +23,10 @@ from packages.core.accounts.otp import (
     verify_otp,
 )
 from packages.core.db import SessionFactory
+from tests.fakes import RecordingSender
 
 SECRET = b"test-secret"
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
-
-
-class RecordingSender:
-    def __init__(self) -> None:
-        self.sent: list[tuple[Channel, str, str]] = []
-
-    def send(self, channel: Channel, destination: str, code: str) -> None:
-        self.sent.append((channel, destination, code))
-
-    @property
-    def last_code(self) -> str:
-        return self.sent[-1][2]
 
 
 def _email() -> str:

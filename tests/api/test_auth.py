@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from apps.api.main import app
 from packages.core.accounts.models import OtpChallenge
 from packages.core.accounts.otp import MAX_ATTEMPTS
-from tests.api.conftest import RecordingSender
+from tests.fakes import RecordingSender
 
 client = TestClient(app)
 
